@@ -13,16 +13,29 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 - Lightroom-style keys: `0`–`5` stars, `P`/`X`/`U` flags, `6`–`9` colour labels, `Shift` to apply and advance.
 - Burst detection, focus check (detail relative to the sharpest frame in the burst) and clipping stats.
 - Cull assist marks soft burst frames, blurred, blown out and black frames as suggested rejects. Your own flags are never touched.
+- **Smart cull** (no AI, no internet): groups similar shots and bursts, keeps the best frame of each, marks highlights, and rejects blurry, closed-eye, badly exposed and duplicate frames. Choose *Keep about N photos* or a lenient–strict slider, and *Learn from my picks* to tune it to your taste.
+- **Faces and people**: on-device face detection and recognition. Faces are grouped into people you can name; click a person to show only their photos, or sort by person. The info panel zooms in on every face and shows whether the eyes are open.
+- **Buckets**: Selected, Highlights, Closed eyes, Blurry, Duplicates and People, each with a count.
+- **Spray can** (`B` in the grid): drag across thumbnails to paint a flag, rating, label or keyword.
+- **Keywords and categories**, shown in the library panel as filters.
+- **Lightroom and Capture One sync**: ratings, rejects, labels and keywords go into `.xmp` files next to RAW photos (can be turned off), and existing XMP ratings are read on import.
 - **AI cull** with your own API key: Google Gemini, TypeSafe's Jev decision model (directly or through OpenRouter), or any OpenAI-compatible service (OpenAI, OpenRouter, or a local Ollama / LM Studio).
   Bursts are sent together so the model picks the best frame. Verdicts are stored in the sidecar and only become flags when you press *Apply*.
+
+**Process folder, in one click**
+- Auto cull, categorize (People, Portrait, Group, Landscape, Nature, Sunset, Night, Astro, Indoor, Monochrome, Close-up), auto edit every photo (no AI, or with Jev), and sort the files into `Year/Year-Month-Day` folders.
+- Sorting into folders moves each photo with its sidecars, and can be undone, even after a restart.
 
 **Opens almost anything**
 - RAW from all major cameras via [rawler](https://github.com/dnglab/dnglab) (Canon CR3/CR2, Nikon, Sony, Fuji, Olympus, Panasonic, Pentax, DNG, …).
 - HEIF / HEIC, JPEG, PNG, TIFF (8/16-bit), WebP, AVIF, GIF, BMP, OpenEXR.
 
 **Editing**
-- Scene-linear float pipeline: white balance, exposure, contrast, highlights, shadows, whites, blacks, texture, clarity, vibrance, saturation, sharpening, vignette.
-- Crop with aspect presets, straighten, rotate.
+- Scene-linear float pipeline: white balance, exposure, contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance, saturation.
+- Tone curve, colour mixer (hue, saturation and luminance for 8 colours), black and white with a B&W mix, colour grading of shadows and highlights.
+- Sharpening, noise reduction (luminance and colour), vignette and film grain.
+- Crop with aspect presets, straighten, auto straighten, rotate.
+- Presets: nine built in (Natural, Vivid, Matte film, Warm sunset, Cool blue, two B&W, Night sky, Portrait soft) plus your own. Apply one to many photos from the library.
 - Masks: brush, linear and radial gradients, luminance range, colour range, **subject** and **sky**, combined with add / subtract / intersect, each with its own local adjustments.
 - Subject detection runs on-device with a bundled U²-Net model; sky detection is a fast colour and gradient flood fill.
 - **Auto edit**: fully algorithmic (no key, no internet), or *Auto with Jev*, where Jev decides which settings to change and which way and the algorithms set the amounts.
@@ -44,6 +57,7 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 | `6` `7` `8` `9` | Red / yellow / green / blue label |
 | `Shift` + any of the above | Apply and go to the next photo |
 | `G` / `E` / `C` / `D` | Library / loupe / compare / develop |
+| `B` (grid) | Spray can on / off |
 | `Z`, `Space`, double-click | Toggle 100 % zoom |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
 | `Ctrl+A` | Select all shown |
@@ -94,5 +108,6 @@ On Windows, `cargo build --release` produces `target\release\stillscraft.exe`.
 Stillscraft is licensed under the GNU AGPL v3.0 or later (see [LICENSE](LICENSE)).
 
 Third-party parts: RAW decoding by rawler (LGPL-2.1), subject detection model U²-Net
-(Qin et al., Apache-2.0, `models/u2netp.onnx`), GUI by egui/eframe (MIT/Apache-2.0).
+(Qin et al., Apache-2.0, `models/u2netp.onnx`), face detection model YuNet (OpenCV Zoo, MIT, `models/yunet.onnx`),
+face recognition model SFace (OpenCV Zoo, Apache-2.0, `models/sface.onnx`), GUI by egui/eframe (MIT/Apache-2.0).
 Ideas for the culling workflow came from LightCraft (MIT/Apache-2.0).

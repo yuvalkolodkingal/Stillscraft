@@ -1,13 +1,19 @@
-**New**
-- **Auto edit** in Develop:
-  - *Auto* is fully algorithmic and needs no key or internet. It measures the photo and sets exposure, white balance, highlights, shadows, whites, blacks, contrast, vibrance and clarity.
-  - *Auto with Jev*: Jev looks at the photo and decides which settings to change and in which direction. The algorithms then work out how far to move each one from measurements of the image.
-- **Jev through OpenRouter**: in AI cull settings, choose Jev and then OpenRouter, and paste your OpenRouter key (`typesafe/jev-1.14` by default). The TypeSafe API is still available.
+**New: culling**
+- **Smart cull** with no AI and no internet. It groups similar shots and bursts, keeps the best frame of each group, makes the top ones highlights (pick + 5 stars), and rejects blurry, closed-eye, badly exposed and duplicate frames. Choose *Keep about N photos* or use the Lenient–Strict slider. *Learn from my picks* tunes it to your taste. Your own flags are never changed, and Ctrl+Z undoes it.
+- **Faces and people**: faces are found and recognised on your computer. The People panel groups them into people you can name (right-click). Click a person to see only their photos, or sort by person.
+- Face zoom in the info panel, with an open or closed eyes check for every face.
+- **Buckets**: Selected, Highlights, Closed eyes, Blurry, Duplicates and People.
+- **Spray can** (B in the grid): drag over thumbnails to paint a flag, rating, label or keyword.
+- **Keywords**: add and remove them in the info panel, and filter by them in the library panel.
+- **Lightroom / Capture One sync**: ratings, rejects, labels and keywords are written to `.xmp` files next to RAW photos (a checkbox turns it off). XMP ratings and keywords are read when a folder is added.
 
-**Improved**
-- AI cull retries when the provider is busy or rate-limited (HTTP 429, 5xx, or 402 while other requests are in flight), and waits as the provider asks.
-- When you really are out of credits, AI cull stops with one clear message instead of failing every photo. Photos judged so far are kept.
-- AI cull runs 2 requests at a time by default (adjustable in settings).
+**New: Process folder**
+- One click to auto cull, categorize (People, Portrait, Landscape, Night, Astro, Sunset and more), auto edit every photo (no AI, or with Jev), and sort files into Year / Year-Month-Day folders.
+- Moving files is undoable, even after a restart.
+
+**New: editing**
+- Tone curve, colour mixer (HSL for 8 colours), black and white with a B&W mix, colour grading, dehaze, noise reduction, film grain, and auto straighten.
+- Presets: 9 built in (including Night sky) plus your own. Apply a preset to many photos at once from the library.
 
 **Downloads**
 - Windows: `stillscraft-windows-x86_64.zip`

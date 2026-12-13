@@ -32,6 +32,19 @@ pub struct Edits {
     pub crop: Option<[f32; 4]>,
     /// Local adjustments, applied in order.
     pub masks: Vec<MaskLayer>,
+    pub dehaze: f32,     // -100..100
+    pub nr_luma: f32,    // 0..100
+    pub nr_chroma: f32,  // 0..100
+    /// Tone curve points on display values, empty = straight line.
+    pub curve: Vec<[f32; 2]>,
+    /// HSL mixer, [hue, sat, lum] per band (red, orange, yellow, green, aqua, blue, purple, magenta).
+    pub hsl: [[f32; 3]; 8],
+    /// Colour grading: shadow hue, shadow sat, highlight hue, highlight sat, balance.
+    pub grade: [f32; 5],
+    /// Black and white (the HSL luminance values become the B&W mix).
+    pub mono: bool,
+    pub grain: f32,      // 0..100
+    pub grain_size: f32, // px at 2000 px, 0.5..4
 }
 
 impl Default for Edits {
@@ -55,6 +68,15 @@ impl Default for Edits {
             angle: 0.0,
             crop: None,
             masks: Vec::new(),
+            dehaze: 0.0,
+            nr_luma: 0.0,
+            nr_chroma: 0.0,
+            curve: Vec::new(),
+            hsl: [[0.0; 3]; 8],
+            grade: [220.0, 0.0, 40.0, 0.0, 0.0],
+            mono: false,
+            grain: 0.0,
+            grain_size: 1.0,
         }
     }
 }
@@ -73,6 +95,13 @@ const KNOWN: &[&str] = &[
     "crop",
     "flip",
     "rotate",
+    "dehaze",
+    "denoise",
+    "tone_curve",
+    "hsl_mixer",
+    "split_tone",
+    "monochrome",
+    "grain",
 ];
 
 /// photo-studio contrast is `Y' = f (Y/f)^(1+c)`; the slider's ±100 maps to c = ±0.5.
@@ -172,6 +201,46 @@ impl Edits {
                 "saturation" => e.saturation = f(&p, "amount").unwrap_or(0.0),
                 "sharpen" => e.sharpen = f(&p, "amount").unwrap_or(0.0) * 100.0,
                 "vignette" => e.vignette = f(&p, "amount").unwrap_or(0.0) * 100.0,
+                "dehaze" => e.dehaze = (f(&p, "strength").unwrap_or(0.0) * 1e4).round() / 100.0,
+                "denoise" => {
+                    e.nr_luma = f(&p, "luma").unwrap_or(0.0);
+                    e.nr_chroma = f(&p, "chroma").unwrap_or(0.0);
+                }
+                "tone_curve" => {
+                    e.curve = p
+                        .get("points")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|q| q.as_array().filter(|q| q.len() == 2).map(|q| [q[0].as_f64().unwrap_or(0.0) as f32, q[1].as_f64().unwrap_or(0.0) as f32]))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if crate::looks::is_identity(&e.curve) {
+                        e.curve.clear();
+                    }
+                }
+                "hsl_mixer" => {
+                    for (i, b) in crate::looks::BANDS.iter().enumerate() {
+                        for (j, q) in ["hue", "sat", "lum"].iter().enumerate() {
+                            e.hsl[i][j] = f(&p, &format!("{b}_{q}")).unwrap_or(0.0);
+                        }
+                    }
+                }
+                "split_tone" => {
+                    e.grade = [
+                        f(&p, "shadow_hue").unwrap_or(220.0),
+                        f(&p, "shadow_sat").unwrap_or(0.0),
+                        f(&p, "highlight_hue").unwrap_or(40.0),
+                        f(&p, "highlight_sat").unwrap_or(0.0),
+                        f(&p, "balance").unwrap_or(0.0),
+                    ]
+                }
+                "monochrome" => e.mono = f(&p, "amount").unwrap_or(1.0) > 0.5,
+                "grain" => {
+                    e.grain = (f(&p, "amount").unwrap_or(0.0) / 0.0009 * 100.0).round() / 100.0;
+                    e.grain_size = f(&p, "size").unwrap_or(1.0);
+                }
                 "flip" => e.turns = (p.get("turns").and_then(|v| v.as_i64()).unwrap_or(0).rem_euclid(4)) as u8,
                 "rotate" => e.angle = f(&p, "angle").unwrap_or(0.0),
                 "crop" => {
@@ -241,6 +310,35 @@ impl Edits {
         if self.vignette != 0.0 {
             out.push(entry("vignette", json!({"amount": self.vignette / 100.0})));
         }
+        if self.nr_luma != 0.0 || self.nr_chroma != 0.0 {
+            out.push(entry("denoise", json!({"luma": self.nr_luma, "chroma": self.nr_chroma})));
+        }
+        if self.dehaze != 0.0 {
+            out.push(entry("dehaze", json!({"strength": self.dehaze / 100.0})));
+        }
+        if self.hsl != [[0.0; 3]; 8] {
+            let mut m = serde_json::Map::new();
+            for (i, b) in crate::looks::BANDS.iter().enumerate() {
+                for (j, q) in ["hue", "sat", "lum"].iter().enumerate() {
+                    m.insert(format!("{b}_{q}"), json!(self.hsl[i][j]));
+                }
+            }
+            out.push(entry("hsl_mixer", Value::Object(m)));
+        }
+        if self.mono {
+            out.push(entry("monochrome", json!({"filter": "neutral", "amount": 1.0})));
+        }
+        if !crate::looks::is_identity(&self.curve) {
+            out.push(entry("tone_curve", json!({"points": self.curve, "mode": "rgb"})));
+        }
+        if self.grade[1] != 0.0 || self.grade[3] != 0.0 {
+            let g = self.grade;
+            out.push(entry("split_tone", json!({"shadow_hue": g[0], "shadow_sat": g[1], "highlight_hue": g[2], "highlight_sat": g[3], "balance": g[4]})));
+        }
+        if self.grain != 0.0 {
+            // photo-studio's amount is a standard deviation in display units
+            out.push(entry("grain", json!({"amount": self.grain * 0.0009, "size": self.grain_size})));
+        }
         for layer in &self.masks {
             let spec = parts_to_json(&layer.parts);
             let a = &layer.adj;
@@ -273,7 +371,7 @@ mod tests {
 
     #[test]
     fn round_trip_and_keeps_foreign_ops() {
-        let foreign = entry("grain", json!({"amount": 0.03}));
+        let foreign = entry("lut3d", json!({"path": "film.cube"}));
         let e = Edits { exposure: 0.7, shadows: 30.0, contrast: 20.0, turns: 1, crop: Some([0.1, 0.1, 0.8, 0.8]), ..Default::default() };
         let stack = e.to_stack(&[foreign.clone()]);
         let (back, unknown) = Edits::from_stack(&stack);
@@ -281,8 +379,19 @@ mod tests {
         assert_eq!(back.exposure, 0.7);
         assert_eq!(back.turns, 1);
         assert_eq!(back.crop, e.crop);
-        assert_eq!(unknown, vec!["grain".to_string()]);
+        assert_eq!(unknown, vec!["lut3d".to_string()]);
         assert!(stack.contains(&foreign));
+    }
+
+    #[test]
+    fn lightroom_tools_round_trip() {
+        let mut e = Edits { dehaze: 30.0, nr_luma: 40.0, nr_chroma: 60.0, mono: true, grain: 25.0, grain_size: 1.5, ..Default::default() };
+        e.curve = vec![[0.0, 0.05], [0.5, 0.55], [1.0, 1.0]];
+        e.hsl[5] = [10.0, -20.0, 15.0];
+        e.grade = [210.0, 30.0, 45.0, 20.0, -10.0];
+        let (back, unknown) = Edits::from_stack(&e.to_stack(&[]));
+        assert!(unknown.is_empty());
+        assert_eq!(back, e);
     }
 
     #[test]

@@ -198,6 +198,10 @@ pub struct Develop {
     auto_note: Option<String>,
     /// AI settings from the app (for Auto with Jev)
     pub ai_settings: Option<crate::ai_cull::AiSettings>,
+    hsl_tab: usize,
+    presets: Vec<crate::presets::Preset>,
+    preset_name: String,
+    curve_drag: Option<usize>,
 }
 
 fn new_id() -> String {
@@ -262,6 +266,10 @@ impl Develop {
             auto_rx: None,
             auto_note: None,
             ai_settings: None,
+            hsl_tab: 0,
+            presets: crate::presets::all(),
+            preset_name: String::new(),
+            curve_drag: None,
         }
     }
 
@@ -541,7 +549,11 @@ impl Develop {
 
     // ------------------------------------------------------------------ panel
 
-    fn slider(&mut self, ui: &mut Ui, label: &str, get: fn(&mut Edits) -> &mut f32, range: std::ops::RangeInclusive<f32>, decimals: usize) {
+    fn slider(&mut self, ui: &mut Ui, label: &str, get: impl Fn(&mut Edits) -> &mut f32, range: std::ops::RangeInclusive<f32>, decimals: usize) {
+        self.slider_def(ui, label, get, range, decimals, 0.0);
+    }
+
+    fn slider_def(&mut self, ui: &mut Ui, label: &str, get: impl Fn(&mut Edits) -> &mut f32, range: std::ops::RangeInclusive<f32>, decimals: usize, default: f32) {
         let mut v = *get(&mut self.edits);
         let resp = ui
             .horizontal(|ui| {
@@ -555,7 +567,7 @@ impl Develop {
             .inner;
         if resp.0.double_clicked() || resp.1.double_clicked() {
             self.checkpoint();
-            *get(&mut self.edits) = 0.0;
+            *get(&mut self.edits) = default;
             self.changed();
             return;
         }
@@ -638,6 +650,38 @@ impl Develop {
                 self.edits = Edits::default();
                 self.changed();
             }
+            let mut chosen = None;
+            egui::ComboBox::from_id_salt("dev_presets").selected_text("Presets").width(110.0).show_ui(ui, |ui| {
+                for (i, p) in self.presets.iter().enumerate() {
+                    if ui.selectable_label(false, if p.builtin { p.name.clone() } else { format!("★ {}", p.name) }).clicked() {
+                        chosen = Some(i);
+                    }
+                }
+            });
+            if let Some(i) = chosen {
+                self.checkpoint();
+                self.edits = crate::presets::apply(&self.presets[i].edits, &self.edits);
+                self.changed();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.preset_name).hint_text("New preset name").desired_width(130.0));
+            let name = self.preset_name.trim().to_string();
+            if ui.add_enabled(!name.is_empty(), egui::Button::new("Save preset")).on_hover_text("Saves the look (not crop or masks)").clicked() {
+                match crate::presets::save(&name, &self.edits) {
+                    Ok(()) => {
+                        self.presets = crate::presets::all();
+                        self.preset_name.clear();
+                        self.auto_note = Some(format!("Saved preset “{name}”"));
+                    }
+                    Err(e) => self.error = Some(format!("Could not save preset: {e:#}")),
+                }
+            }
+            if self.presets.iter().any(|p| !p.builtin && p.name == name) && ui.small_button("Delete").clicked() {
+                let _ = crate::presets::delete(&name);
+                self.presets = crate::presets::all();
+                self.preset_name.clear();
+            }
         });
         ui.horizontal(|ui| {
             if ui.add_enabled(!self.history.is_empty(), egui::Button::new("Undo")).clicked() {
@@ -664,12 +708,30 @@ impl Develop {
         egui::CollapsingHeader::new(RichText::new("Presence").strong()).default_open(true).show(ui, |ui| {
             self.slider(ui, "Texture", |e| &mut e.texture, -100.0..=100.0, 0);
             self.slider(ui, "Clarity", |e| &mut e.clarity, -100.0..=100.0, 0);
+            self.slider(ui, "Dehaze", |e| &mut e.dehaze, -100.0..=100.0, 0);
             self.slider(ui, "Vibrance", |e| &mut e.vibrance, -100.0..=100.0, 0);
             self.slider(ui, "Saturation", |e| &mut e.saturation, -100.0..=100.0, 0);
         });
-        egui::CollapsingHeader::new(RichText::new("Detail and effects").strong()).default_open(false).show(ui, |ui| {
+        egui::CollapsingHeader::new(RichText::new("Tone curve").strong()).default_open(false).show(ui, |ui| self.curve_editor(ui));
+        egui::CollapsingHeader::new(RichText::new("Color mixer").strong()).default_open(false).show(ui, |ui| self.color_mixer(ui));
+        egui::CollapsingHeader::new(RichText::new("Color grading").strong()).default_open(false).show(ui, |ui| {
+            ui.label(RichText::new("Shadows").weak());
+            self.slider_def(ui, "Hue", |e| &mut e.grade[0], 0.0..=360.0, 0, 220.0);
+            self.slider(ui, "Saturation", |e| &mut e.grade[1], 0.0..=100.0, 0);
+            ui.label(RichText::new("Highlights").weak());
+            self.slider_def(ui, "Hue", |e| &mut e.grade[2], 0.0..=360.0, 0, 40.0);
+            self.slider(ui, "Saturation", |e| &mut e.grade[3], 0.0..=100.0, 0);
+            self.slider(ui, "Balance", |e| &mut e.grade[4], -100.0..=100.0, 0);
+        });
+        egui::CollapsingHeader::new(RichText::new("Detail").strong()).default_open(false).show(ui, |ui| {
             self.slider(ui, "Sharpening", |e| &mut e.sharpen, 0.0..=150.0, 0);
+            self.slider(ui, "Noise", |e| &mut e.nr_luma, 0.0..=100.0, 0);
+            self.slider(ui, "Color noise", |e| &mut e.nr_chroma, 0.0..=100.0, 0);
+        });
+        egui::CollapsingHeader::new(RichText::new("Effects").strong()).default_open(false).show(ui, |ui| {
             self.slider(ui, "Vignette", |e| &mut e.vignette, -100.0..=100.0, 0);
+            self.slider(ui, "Grain", |e| &mut e.grain, 0.0..=100.0, 0);
+            self.slider_def(ui, "Grain size", |e| &mut e.grain_size, 0.5..=4.0, 1, 1.0);
         });
         egui::CollapsingHeader::new(RichText::new("Crop and straighten").strong()).default_open(false).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -687,6 +749,21 @@ impl Develop {
                 }
                 if ui.selectable_label(self.tool == Tool::Crop, "✂ Crop (R)").clicked() {
                     self.tool = if self.tool == Tool::Crop { Tool::None } else { Tool::Crop };
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.small.is_some(), egui::Button::new("Auto straighten")).on_hover_text("Levels the horizon or the strongest vertical lines").clicked()
+                    && let Some(small) = &self.small
+                {
+                    match crate::looks::auto_straighten(&small.rotated90(self.edits.turns)) {
+                        Some(a) => {
+                            self.checkpoint();
+                            self.edits.angle = (a * 10.0).round() / 10.0;
+                            self.changed();
+                            self.auto_note = Some(format!("Straightened by {:.1}°", self.edits.angle));
+                        }
+                        None => self.auto_note = Some("No clear horizon or vertical lines found".into()),
+                    }
                 }
             });
             self.slider(ui, "Straighten", |e| &mut e.angle, -45.0..=45.0, 1);
@@ -710,6 +787,135 @@ impl Develop {
             }
         });
         egui::CollapsingHeader::new(RichText::new("Masks").strong()).default_open(true).show(ui, |ui| self.masks_panel(ui));
+    }
+
+    fn color_mixer(&mut self, ui: &mut Ui) {
+        let mut mono = self.edits.mono;
+        if ui.checkbox(&mut mono, "Black & white").changed() {
+            self.checkpoint();
+            self.edits.mono = mono;
+            self.changed();
+        }
+        let names = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
+        let ch = if self.edits.mono {
+            ui.label(RichText::new("B&W mix: how bright each colour turns out").weak());
+            2
+        } else {
+            ui.horizontal(|ui| {
+                for (i, t) in ["Hue", "Saturation", "Luminance"].iter().enumerate() {
+                    if ui.selectable_label(self.hsl_tab == i, *t).clicked() {
+                        self.hsl_tab = i;
+                    }
+                }
+            });
+            self.hsl_tab
+        };
+        for (b, n) in names.iter().enumerate() {
+            self.slider(ui, n, move |e| &mut e.hsl[b][ch], -100.0..=100.0, 0);
+        }
+    }
+
+    fn curve_editor(&mut self, ui: &mut Ui) {
+        let size = ui.available_width().min(260.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, 3.0, Color32::from_gray(22));
+        // faint histogram of the current render
+        let lum: Vec<u32> = (0..256).map(|i| self.hist[0][i] + self.hist[1][i] + self.hist[2][i]).collect();
+        let max = lum[2..254].iter().copied().max().unwrap_or(1).max(1) as f32;
+        for (i, v) in lum.iter().enumerate() {
+            let x = rect.min.x + rect.width() * i as f32 / 255.0;
+            let hgt = (*v as f32 / max).min(1.0) * rect.height() * 0.9;
+            p.line_segment([pos2(x, rect.max.y), pos2(x, rect.max.y - hgt)], Stroke::new(1.0, Color32::from_gray(45)));
+        }
+        for i in 1..4 {
+            let t = i as f32 / 4.0;
+            let c = Stroke::new(1.0, Color32::from_gray(55));
+            p.line_segment([pos2(rect.min.x + t * rect.width(), rect.min.y), pos2(rect.min.x + t * rect.width(), rect.max.y)], c);
+            p.line_segment([pos2(rect.min.x, rect.min.y + t * rect.height()), pos2(rect.max.x, rect.min.y + t * rect.height())], c);
+        }
+        let mut pts = if self.edits.curve.is_empty() { vec![[0.0, 0.0], [1.0, 1.0]] } else { self.edits.curve.clone() };
+        let to_s = |q: [f32; 2]| pos2(rect.min.x + q[0] * rect.width(), rect.max.y - q[1] * rect.height());
+        let from_s = |s: Pos2| [((s.x - rect.min.x) / rect.width()).clamp(0.0, 1.0), ((rect.max.y - s.y) / rect.height()).clamp(0.0, 1.0)];
+        let lut = crate::looks::curve_lut(&pts);
+        let line: Vec<Pos2> = (0..=64).map(|i| {
+            let x = i as f32 / 64.0;
+            to_s([x, lut[((x * (lut.len() - 1) as f32) as usize).min(lut.len() - 1)]])
+        }).collect();
+        p.add(egui::Shape::line(line, Stroke::new(2.0, Color32::from_gray(220))));
+        for q in &pts {
+            p.circle_filled(to_s(*q), 4.5, Color32::WHITE);
+        }
+        let near = |pts: &[[f32; 2]], s: Pos2| pts.iter().position(|q| to_s(*q).distance(s) < 10.0);
+        let mut changed = false;
+        if resp.drag_started()
+            && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        {
+            self.checkpoint();
+            self.curve_drag = match near(&pts, origin) {
+                Some(i) => Some(i),
+                None => {
+                    let q = from_s(origin);
+                    let i = pts.iter().position(|p| p[0] > q[0]).unwrap_or(pts.len());
+                    pts.insert(i, q);
+                    changed = true;
+                    Some(i)
+                }
+            };
+        }
+        if resp.dragged()
+            && let (Some(i), Some(pos)) = (self.curve_drag, resp.interact_pointer_pos())
+            && i < pts.len()
+        {
+            let mut q = from_s(pos);
+            let lo = if i == 0 { 0.0 } else { pts[i - 1][0] + 0.01 };
+            let hi = if i + 1 == pts.len() { 1.0 } else { pts[i + 1][0] - 0.01 };
+            q[0] = q[0].clamp(lo, hi.max(lo));
+            pts[i] = q;
+            changed = true;
+        }
+        if resp.drag_stopped() {
+            self.curve_drag = None;
+        }
+        if resp.clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+            && near(&pts, pos).is_none()
+        {
+            self.checkpoint();
+            let q = from_s(pos);
+            let i = pts.iter().position(|p| p[0] > q[0]).unwrap_or(pts.len());
+            pts.insert(i, q);
+            changed = true;
+        }
+        if (resp.double_clicked() || resp.secondary_clicked())
+            && let Some(pos) = resp.interact_pointer_pos()
+            && let Some(i) = near(&pts, pos)
+            && i > 0
+            && i + 1 < pts.len()
+        {
+            self.checkpoint();
+            pts.remove(i);
+            changed = true;
+        }
+        if changed {
+            self.edits.curve = if crate::looks::is_identity(&pts) { Vec::new() } else { pts };
+            self.changed();
+        }
+        resp.on_hover_text("Click to add a point, drag to move, right-click a point to remove it");
+        ui.horizontal_wrapped(|ui| {
+            for (name, c) in [
+                ("Linear", vec![]),
+                ("Medium contrast", vec![[0.0, 0.0], [0.25, 0.21], [0.75, 0.8], [1.0, 1.0]]),
+                ("Strong contrast", vec![[0.0, 0.0], [0.25, 0.17], [0.75, 0.85], [1.0, 1.0]]),
+                ("Matte", vec![[0.0, 0.08], [0.25, 0.25], [0.75, 0.78], [1.0, 0.95]]),
+            ] {
+                if ui.small_button(name).clicked() {
+                    self.checkpoint();
+                    self.edits.curve = c;
+                    self.changed();
+                }
+            }
+        });
     }
 
     /// Crop rectangle adjusted to the chosen aspect ratio, centred on the current one.

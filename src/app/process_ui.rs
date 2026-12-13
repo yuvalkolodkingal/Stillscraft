@@ -76,7 +76,7 @@ impl StillscraftApp {
         ui.horizontal(|ui| {
             let on = self.spray.is_some();
             if ui
-                .selectable_label(on, "🖌 Spray can")
+                .selectable_label(on, "Spray can")
                 .on_hover_text("Paint a flag, rating, label or keyword over thumbnails by dragging across them (B)")
                 .clicked()
             {
@@ -145,7 +145,7 @@ impl StillscraftApp {
         self.order_dirty = true;
         self.toast(match errors.first() {
             Some(e) => format!("Could not save: {e}"),
-            None => format!("{} → {} photos (Ctrl+Z undoes)", s.name(), ids.len()),
+            None => format!("{}: {} photos (Ctrl+Z undoes)", s.name(), ids.len()),
         });
     }
 
@@ -214,6 +214,40 @@ impl StillscraftApp {
         });
         if self.filter.keyword != before {
             self.order_dirty = true;
+        }
+        ui.separator();
+    }
+
+    /// Apply a develop preset to the selected photos (or the current one).
+    pub(super) fn presets_ui(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("PRESETS").small().strong());
+        let ids: Vec<usize> = if self.selection.is_empty() { self.cursor.into_iter().collect() } else { self.selection.iter().copied().collect() };
+        let mut chosen = None;
+        ui.add_enabled_ui(!ids.is_empty(), |ui| {
+            egui::ComboBox::from_id_salt("lib_presets").selected_text(format!("Apply to {} photos", ids.len())).show_ui(ui, |ui| {
+                for p in crate::presets::all() {
+                    if ui.selectable_label(false, if p.builtin { p.name.clone() } else { format!("★ {}", p.name) }).clicked() {
+                        chosen = Some(p);
+                    }
+                }
+            });
+        });
+        if let Some(p) = chosen {
+            let mut n = 0;
+            for id in &ids {
+                let Some(e) = self.lib.get(*id).cloned() else { continue };
+                if let Ok(mut sc) = crate::sidecar::Sidecar::load(&e.primary) {
+                    let (own, _) = crate::edits::Edits::from_stack(&sc.stack());
+                    let ed = crate::presets::apply(&p.edits, &own);
+                    sc.set_stack(ed.to_stack(&sc.stack()));
+                    if sc.save(&e.primary).is_ok() {
+                        n += 1;
+                        self.mark_edited(*id, !ed.is_default());
+                        self.thumbs.remove(id);
+                    }
+                }
+            }
+            self.toast(format!("Preset “{}” applied to {n} photos", p.name));
         }
         ui.separator();
     }

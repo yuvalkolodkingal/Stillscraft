@@ -230,6 +230,7 @@ impl StillscraftApp {
         });
         ui.label(RichText::new("Ctrl+Z undoes a cull.").weak().small());
         ui.separator();
+        self.presets_ui(ui);
         self.ai_panel(ui);
         ui.separator();
         let mut xmp = crate::library::WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed);
@@ -953,6 +954,7 @@ impl StillscraftApp {
                     ("6 7 8 9", "Red / yellow / green / blue label"),
                     ("Shift + any of the above", "Apply and go to the next photo"),
                     ("G / E / C / D", "Library / loupe / compare / develop"),
+                    ("B (grid)", "Spray can on / off"),
                     ("Z or Space, double-click", "Toggle 100 % zoom"),
                     ("Mouse wheel, drag", "Zoom and pan"),
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / redo"),

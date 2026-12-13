@@ -184,6 +184,14 @@ pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: 
         });
     }
 
+    // 1b. noise reduction and dehaze, on scene values before any tone work
+    if e.nr_luma > 0.0 || e.nr_chroma > 0.0 {
+        crate::looks::denoise(&mut out, e.nr_luma, e.nr_chroma, scale);
+    }
+    if e.dehaze != 0.0 {
+        crate::looks::dehaze(&mut out, e.dehaze / 100.0);
+    }
+
     let need_tone = e.highlights != 0.0 || e.shadows != 0.0 || e.whites != 0.0 || e.blacks != 0.0;
     let need_detail = e.clarity != 0.0 || e.masks.iter().any(|m| m.enabled && m.adj.clarity != 0.0);
     let need_local_tone = e.masks.iter().any(|m| m.enabled && (m.adj.highlights != 0.0 || m.adj.shadows != 0.0));
@@ -260,6 +268,14 @@ pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: 
         out.data.par_chunks_mut(3).for_each(|p| saturate(p, s, v));
     }
 
+    // 5b. HSL mixer, or black and white with the HSL luminance as the mix
+    if e.mono {
+        let mix: [f32; 8] = std::array::from_fn(|i| e.hsl[i][2]);
+        crate::looks::monochrome(&mut out, &mix);
+    } else if e.hsl != [[0.0; 3]; 8] {
+        crate::looks::hsl(&mut out, &e.hsl);
+    }
+
     // 6. local adjustments
     let active: Vec<_> = e.masks.iter().filter(|m| m.enabled && !m.adj.is_zero() && !m.parts.is_empty()).collect();
     let shown_layer = show_mask.and_then(|i| e.masks.get(i)).filter(|l| !l.parts.is_empty());
@@ -306,6 +322,12 @@ pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: 
         }
     });
 
+    // 7b. tone curve and colour grading on display values
+    if !crate::looks::is_identity(&e.curve) {
+        crate::looks::apply_curve(&mut out, &e.curve);
+    }
+    crate::looks::split_tone(&mut out, e.grade);
+
     // 8. sharpening: unsharp mask on display luminance
     if e.sharpen > 0.0 {
         let mut y = Plane::new(w, h, 0.0);
@@ -340,6 +362,9 @@ pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: 
             }
         });
     }
+
+    // 10. grain
+    crate::looks::grain(&mut out, e.grain, e.grain_size);
 
     (out, shown_plane)
 }

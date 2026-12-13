@@ -232,7 +232,11 @@ fn bundle(e: &Entry) -> Vec<PathBuf> {
     let mut v = Vec::new();
     for f in e.files() {
         v.push(f.to_path_buf());
-        v.push(crate::sidecar::sidecar_path(f));
+        let sc = crate::sidecar::sidecar_path(f);
+        let mut bak = sc.clone().into_os_string();
+        bak.push(".bak");
+        v.push(sc);
+        v.push(PathBuf::from(bak));
         v.push(crate::xmp::path_for(f));
     }
     v.sort();
