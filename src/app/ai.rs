@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use egui::{Color32, RichText};
 
 use super::*;
-use crate::ai_cull::{self, AiSettings, Progress, Provider};
+use crate::ai_cull::{self, AiSettings, JevHost, Progress, Provider};
 
 /// Largest number of photos sent in one request (a long burst is split).
 const MAX_GROUP: usize = 8;
@@ -119,9 +119,9 @@ impl StillscraftApp {
         if !self.ai.running {
             return;
         }
-        let (new, finished, errors) = {
+        let (new, finished, errors, stopped) = {
             let p = self.ai.progress.lock().unwrap();
-            (p.results[self.ai.stored.min(p.results.len())..].to_vec(), p.finished, p.errors.len())
+            (p.results[self.ai.stored.min(p.results.len())..].to_vec(), p.finished, p.errors.len(), p.stopped.is_some())
         };
         self.ai.stored += new.len();
         for (id, v) in new {
@@ -135,7 +135,9 @@ impl StillscraftApp {
         if finished {
             self.ai.running = false;
             let n = self.ai.stored;
-            self.toast(if errors > 0 { format!("AI cull judged {n} photos, {errors} failed") } else { format!("AI cull judged {n} photos") });
+            self.toast(if stopped {
+                format!("AI cull stopped: out of credits ({n} photos judged)")
+            } else if errors > 0 { format!("AI cull judged {n} photos, {errors} failed") } else { format!("AI cull judged {n} photos") });
         }
     }
 
@@ -225,7 +227,13 @@ impl StillscraftApp {
                 self.apply_ai();
             }
         }
-        let errs = self.ai.progress.lock().unwrap().errors.clone();
+        let (errs, stopped) = {
+            let p = self.ai.progress.lock().unwrap();
+            (p.errors.clone(), p.stopped.clone())
+        };
+        if let Some(m) = stopped {
+            ui.label(RichText::new(m).color(red()).small());
+        }
         if let Some(e) = errs.last() {
             ui.label(RichText::new(format!("{} failed. Last error: {e}", errs.len())).color(red()).small());
         }
@@ -258,17 +266,35 @@ impl StillscraftApp {
                         ui.end_row();
                     }
                     Provider::Jev => {
-                        ui.label("API key");
-                        ui.add(egui::TextEdit::singleline(&mut s.jev_key).password(true).desired_width(300.0).hint_text("TypeSafe or Eden AI key"));
+                        ui.label("Through");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut s.jev_host, JevHost::OpenRouter, "OpenRouter");
+                            ui.selectable_value(&mut s.jev_host, JevHost::TypeSafe, "TypeSafe API");
+                        });
                         ui.end_row();
-                        ui.label("Model");
-                        ui.add(egui::TextEdit::singleline(&mut s.jev_model).desired_width(300.0));
-                        ui.end_row();
-                        ui.label("Base URL");
-                        ui.add(egui::TextEdit::singleline(&mut s.jev_base).desired_width(300.0));
-                        ui.end_row();
+                        match s.jev_host {
+                            JevHost::OpenRouter => {
+                                ui.label("OpenRouter key");
+                                ui.add(egui::TextEdit::singleline(&mut s.openrouter_key).password(true).desired_width(300.0).hint_text("sk-or-… from openrouter.ai/keys"));
+                                ui.end_row();
+                                ui.label("Model");
+                                ui.add(egui::TextEdit::singleline(&mut s.jev_or_model).desired_width(300.0));
+                                ui.end_row();
+                            }
+                            JevHost::TypeSafe => {
+                                ui.label("TypeSafe key");
+                                ui.add(egui::TextEdit::singleline(&mut s.jev_key).password(true).desired_width(300.0));
+                                ui.end_row();
+                                ui.label("Model");
+                                ui.add(egui::TextEdit::singleline(&mut s.jev_model).desired_width(300.0));
+                                ui.end_row();
+                                ui.label("Base URL");
+                                ui.add(egui::TextEdit::singleline(&mut s.jev_base).desired_width(300.0));
+                                ui.end_row();
+                            }
+                        }
                         ui.label("");
-                        ui.label(RichText::new("Jev answers fixed questions (keep or reject, quality level, best frame of a burst) with confidence, instead of writing a reason.").weak().small());
+                        ui.label(RichText::new("Jev answers fixed questions (keep or reject, quality level, best frame of a burst) with confidence, instead of writing a reason. A Jev key also enables Auto with Jev in Develop.").weak().small());
                         ui.end_row();
                     }
                     Provider::OpenAi => {
@@ -330,7 +356,10 @@ impl StillscraftApp {
                                         match s.provider {
                                             Provider::Gemini => s.gemini_model = m.clone(),
                                             Provider::OpenAi => s.openai_model = m.clone(),
-                                            Provider::Jev => s.jev_model = m.clone(),
+                                            Provider::Jev => match s.jev_host {
+                                                JevHost::TypeSafe => s.jev_model = m.clone(),
+                                                JevHost::OpenRouter => s.jev_or_model = m.clone(),
+                                            },
                                         }
                                     }
                                 }

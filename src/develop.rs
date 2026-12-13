@@ -30,7 +30,7 @@ struct Req {
 }
 
 enum Out {
-    Loaded { w: usize, h: usize, is_raw: bool },
+    Loaded { w: usize, h: usize, is_raw: bool, small: Arc<RgbF> },
     Image { generation: u64, img: ColorImage, hist: [[u32; 256]; 3], full: bool, before: bool, size: (usize, usize) },
     Status(String),
     Error(String),
@@ -62,7 +62,8 @@ fn worker(path: PathBuf, rx: Receiver<Req>, tx: Sender<Out>, repaint: impl Fn())
     };
     let full = Arc::new(full);
     let work = Arc::new(full.downscaled(WORK_EDGE));
-    let _ = tx.send(Out::Loaded { w: full.w, h: full.h, is_raw });
+    let small = Arc::new(work.downscaled(crate::auto::AUTO_EDGE * 2));
+    let _ = tx.send(Out::Loaded { w: full.w, h: full.h, is_raw, small });
     repaint();
     let mut caches = [
         WorkerCache { key: String::new(), geo: None, ai: AiMasks::default(), ai_subject_done: false, ai_sky_done: false },
@@ -191,6 +192,12 @@ pub struct Develop {
     painting: bool,
     picking_color: bool,
     closing: bool,
+    /// small pre-geometry copy of the photo for auto edit
+    small: Option<Arc<RgbF>>,
+    auto_rx: Option<Receiver<Result<(Edits, String), String>>>,
+    auto_note: Option<String>,
+    /// AI settings from the app (for Auto with Jev)
+    pub ai_settings: Option<crate::ai_cull::AiSettings>,
 }
 
 fn new_id() -> String {
@@ -251,6 +258,10 @@ impl Develop {
             painting: false,
             picking_color: false,
             closing: false,
+            small: None,
+            auto_rx: None,
+            auto_note: None,
+            ai_settings: None,
         }
     }
 
@@ -374,9 +385,26 @@ impl Develop {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.auto_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.auto_rx = None;
+            self.status = None;
+            match r {
+                Ok((e, note)) => {
+                    self.checkpoint();
+                    self.edits = e;
+                    self.changed();
+                    self.error = None;
+                    self.auto_note = Some(note);
+                }
+                Err(e) => self.error = Some(e),
+            }
+        }
         while let Ok(o) = self.rx.try_recv() {
             match o {
-                Out::Loaded { w, h, is_raw } => {
+                Out::Loaded { w, h, is_raw, small } => {
+                    self.small = Some(small);
                     self.src_size = Some((w, h));
                     self.is_raw = is_raw;
                     self.status = None;
@@ -413,6 +441,47 @@ impl Develop {
                 }
             }
         }
+    }
+
+    /// Run auto edit in the background; `with_jev` asks Jev which way to move each setting.
+    fn start_auto(&mut self, ctx: &egui::Context, with_jev: bool) {
+        let Some(small) = self.small.clone() else { return };
+        let (tx, rx) = unbounded();
+        self.auto_rx = Some(rx);
+        self.auto_note = None;
+        self.status = Some(if with_jev { "Asking Jev how to edit…".into() } else { "Auto editing…".into() });
+        let base = self.edits.clone();
+        let is_raw = self.is_raw;
+        let settings = self.ai_settings.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r = (|| -> Result<(Edits, String), String> {
+                if !with_jev {
+                    return Ok((crate::auto::algorithmic(&small, is_raw, &base), "Auto: algorithmic".into()));
+                }
+                let s = settings.ok_or("Add a Jev key in AI cull settings first")?;
+                // show Jev the photo with tone and colour reset, so its answers are about the photo
+                let mut neutral = base.clone();
+                for k in crate::auto::Knob::ALL {
+                    *k.get(&mut neutral) = 0.0;
+                }
+                let geo = pipeline::apply_geometry(&small, &neutral);
+                let img = pipeline::to_rgb8(&pipeline::render(&geo, is_raw, &neutral, &AiMasks::default()));
+                let mut jpeg = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut jpeg), 88).encode_image(&img).map_err(|e| e.to_string())?;
+                let dirs = crate::ai_cull::jev_edit_directions(&s, &jpeg).map_err(|e| format!("Jev: {e:#}"))?;
+                let note = dirs
+                    .iter()
+                    .filter(|d| d.1 != crate::auto::Dir::Keep)
+                    .map(|(k, d, c)| format!("{} {} ({:.0}%)", k.name(), if *d == crate::auto::Dir::Up { "up" } else { "down" }, c * 100.0))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let note = if note.is_empty() { "Jev: keep everything as it is".into() } else { format!("Jev: {note}") };
+                Ok((crate::auto::guided(&small, is_raw, &base, &dirs), note))
+            })();
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
     }
 
     fn request_renders(&mut self) {
@@ -544,6 +613,26 @@ impl Develop {
             if ui.selectable_label(self.before, "Before / after (\\)").clicked() {
                 self.before = !self.before;
             }
+            let busy = self.auto_rx.is_some() || self.small.is_none();
+            if ui.add_enabled(!busy, egui::Button::new("Auto")).on_hover_text("Algorithmic auto edit: exposure, white balance, tone and colour from measurements").clicked() {
+                let ctx = ui.ctx().clone();
+                self.start_auto(&ctx, false);
+            }
+            let jev = self.ai_settings.as_ref().is_some_and(|s| s.jev_ready());
+            if ui
+                .add_enabled(!busy && jev, egui::Button::new("Auto with Jev"))
+                .on_hover_text("Jev decides which settings to change and which way; the algorithms set the amounts")
+                .on_disabled_hover_text("Add a Jev key in AI cull settings")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.start_auto(&ctx, true);
+            }
+        });
+        if let Some(n) = &self.auto_note {
+            ui.label(RichText::new(n).weak().small());
+        }
+        ui.horizontal(|ui| {
             if ui.button("Reset all").clicked() {
                 self.checkpoint();
                 self.edits = Edits::default();

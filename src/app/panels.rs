@@ -637,6 +637,7 @@ impl StillscraftApp {
             self.develop = Some(Develop::open(ui.ctx(), &e));
         }
         let d = self.develop.as_mut().unwrap();
+        d.ai_settings = Some(self.ai.settings.clone());
         let saved = d.ui(ui);
         if let Some(edited) = saved {
             self.mark_edited(id, edited);

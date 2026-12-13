@@ -13,7 +13,7 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 - Lightroom-style keys: `0`–`5` stars, `P`/`X`/`U` flags, `6`–`9` colour labels, `Shift` to apply and advance.
 - Burst detection, focus check (detail relative to the sharpest frame in the burst) and clipping stats.
 - Cull assist marks soft burst frames, blurred, blown out and black frames as suggested rejects. Your own flags are never touched.
-- **AI cull** with your own API key: Google Gemini, TypeSafe's Jev decision model, or any OpenAI-compatible service (OpenAI, OpenRouter, or a local Ollama / LM Studio).
+- **AI cull** with your own API key: Google Gemini, TypeSafe's Jev decision model (directly or through OpenRouter), or any OpenAI-compatible service (OpenAI, OpenRouter, or a local Ollama / LM Studio).
   Bursts are sent together so the model picks the best frame. Verdicts are stored in the sidecar and only become flags when you press *Apply*.
 
 **Opens almost anything**
@@ -25,6 +25,7 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 - Crop with aspect presets, straighten, rotate.
 - Masks: brush, linear and radial gradients, luminance range, colour range, **subject** and **sky**, combined with add / subtract / intersect, each with its own local adjustments.
 - Subject detection runs on-device with a bundled U²-Net model; sky detection is a fast colour and gradient flood fill.
+- **Auto edit**: fully algorithmic (no key, no internet), or *Auto with Jev*, where Jev decides which settings to change and which way and the algorithms set the amounts.
 - Before/after split view, unlimited undo, copy and paste settings across photos. Edits are non-destructive.
 
 **Export**
@@ -58,7 +59,7 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 
 Open *AI cull → Settings* in the library panel, choose a provider, paste your key and press *List models for this key* to pick a model.
 Keys are stored only on your computer (`~/.config/stillscraft/ai.json` on Linux, `%APPDATA%\stillscraft\ai.json` on Windows),
-or read from `GEMINI_API_KEY` / `JEV_API_KEY` / `OPENAI_API_KEY`. Downscaled copies (1024 px by default) of the photos you judge are uploaded to that provider.
+or read from `GEMINI_API_KEY` / `JEV_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY`. Downscaled copies (1024 px by default) of the photos you judge are uploaded to that provider.
 
 With Jev, each photo gets a keep/maybe/reject decision and a quality level with confidence, and for a burst Jev also picks the best frame;
 image input uses Jev's image mode (`TypeSafe-Danger-Zone-Images`).

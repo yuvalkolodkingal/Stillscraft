@@ -45,6 +45,13 @@ pub struct AiSettings {
     pub jev_model: String,
     #[serde(default = "default_jev_base")]
     pub jev_base: String,
+    /// Where Jev requests go: TypeSafe's own API or OpenRouter.
+    #[serde(default)]
+    pub jev_host: JevHost,
+    #[serde(default)]
+    pub openrouter_key: String,
+    #[serde(default = "default_jev_or_model")]
+    pub jev_or_model: String,
     /// What you care about, added to the instructions ("I like moody, dark landscapes").
     #[serde(default)]
     pub taste: String,
@@ -54,6 +61,17 @@ pub struct AiSettings {
 
 fn default_jev_model() -> String {
     "jev-latest".into()
+}
+
+fn default_jev_or_model() -> String {
+    "typesafe/jev-1.14".into()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JevHost {
+    #[default]
+    TypeSafe,
+    OpenRouter,
 }
 
 fn default_jev_base() -> String {
@@ -72,9 +90,12 @@ impl Default for AiSettings {
             jev_key: String::new(),
             jev_model: default_jev_model(),
             jev_base: default_jev_base(),
+            jev_host: JevHost::TypeSafe,
+            openrouter_key: String::new(),
+            jev_or_model: default_jev_or_model(),
             taste: String::new(),
             image_edge: 1024,
-            parallel: 3,
+            parallel: 2,
         }
     }
 }
@@ -101,6 +122,11 @@ impl AiSettings {
         {
             s.jev_key = k;
         }
+        if s.openrouter_key.is_empty()
+            && let Ok(k) = std::env::var("OPENROUTER_API_KEY")
+        {
+            s.openrouter_key = k;
+        }
         s
     }
 
@@ -122,7 +148,10 @@ impl AiSettings {
         match self.provider {
             Provider::Gemini => &self.gemini_key,
             Provider::OpenAi => &self.openai_key,
-            Provider::Jev => &self.jev_key,
+            Provider::Jev => match self.jev_host {
+                JevHost::TypeSafe => &self.jev_key,
+                JevHost::OpenRouter => &self.openrouter_key,
+            },
         }
     }
 
@@ -130,8 +159,24 @@ impl AiSettings {
         match self.provider {
             Provider::Gemini => &self.gemini_model,
             Provider::OpenAi => &self.openai_model,
-            Provider::Jev => &self.jev_model,
+            Provider::Jev => self.jev_model_for_host(),
         }
+    }
+
+    pub fn jev_model_for_host(&self) -> &str {
+        match self.jev_host {
+            JevHost::TypeSafe => &self.jev_model,
+            JevHost::OpenRouter => &self.jev_or_model,
+        }
+    }
+
+    /// Jev can also drive auto edit.
+    pub fn jev_ready(&self) -> bool {
+        let key = match self.jev_host {
+            JevHost::TypeSafe => &self.jev_key,
+            JevHost::OpenRouter => &self.openrouter_key,
+        };
+        !key.trim().is_empty() && !self.jev_model_for_host().trim().is_empty()
     }
 
     /// Local OpenAI-compatible servers (Ollama, LM Studio) need no key.
@@ -204,19 +249,61 @@ fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(120))).http_status_as_error(false).build().into()
 }
 
-fn post(url: &str, headers: &[(&str, String)], body: &Value) -> anyhow::Result<Value> {
-    let mut req = agent().post(url);
-    for (k, v) in headers {
-        req = req.header(*k, v);
+/// The provider refused for lack of credits or quota; the whole batch should stop.
+#[derive(Debug)]
+pub struct OutOfCredits(pub String);
+
+impl std::fmt::Display for OutOfCredits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
     }
-    let mut resp = req.send_json(body)?;
-    let status = resp.status();
-    let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
-    if !status.is_success() {
+}
+
+impl std::error::Error for OutOfCredits {}
+
+/// POST with retries: 429 (rate limit), 402 (credits held by requests in flight), 5xx and
+/// network errors are retried with growing waits (honouring Retry-After). A 402 that persists
+/// becomes `OutOfCredits` so the caller can stop instead of failing every photo.
+fn post(url: &str, headers: &[(&str, String)], body: &Value) -> anyhow::Result<Value> {
+    let waits = [2u64, 5, 12, 25];
+    let mut attempt = 0;
+    loop {
+        let mut req = agent().post(url);
+        for (k, v) in headers {
+            req = req.header(*k, v);
+        }
+        let (status, v, retry_after) = match req.send_json(body) {
+            Ok(mut resp) => {
+                let status = resp.status();
+                let retry_after = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).and_then(|t| t.trim().parse::<u64>().ok());
+                let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
+                (status.as_u16(), v, retry_after)
+            }
+            Err(e) => {
+                if attempt < waits.len() {
+                    std::thread::sleep(std::time::Duration::from_secs(waits[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(e.into());
+            }
+        };
+        if (200..300).contains(&status) {
+            return Ok(v);
+        }
         let msg = error_text(&v);
+        let retry = matches!(status, 402 | 408 | 429 | 500 | 502 | 503 | 504 | 529);
+        if retry && attempt < waits.len() {
+            let wait = retry_after.unwrap_or(waits[attempt]).min(60);
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+            attempt += 1;
+            continue;
+        }
+        if status == 402 || (status == 429 && msg.to_lowercase().contains("quota")) {
+            return Err(OutOfCredits(format!("HTTP {status}: {msg}")).into());
+        }
         anyhow::bail!("HTTP {status}: {msg}");
     }
-    Ok(v)
 }
 
 fn get(url: &str, headers: &[(&str, String)]) -> anyhow::Result<Value> {
@@ -267,6 +354,19 @@ pub fn list_models(s: &AiSettings) -> anyhow::Result<Vec<String>> {
             let base = s.openai_base.trim_end_matches('/');
             let v = get(&format!("{base}/models"), &[("Authorization", format!("Bearer {}", s.openai_key))])?;
             let mut out: Vec<String> = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
+            out.sort();
+            Ok(out)
+        }
+        Provider::Jev if s.jev_host == JevHost::OpenRouter => {
+            let v = get("https://openrouter.ai/api/v1/models", &[("Authorization", format!("Bearer {}", s.openrouter_key.trim()))])?;
+            let mut out: Vec<String> = v["data"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m["id"].as_str())
+                .filter(|id| id.starts_with("typesafe/"))
+                .map(str::to_string)
+                .collect();
             out.sort();
             Ok(out)
         }
@@ -382,23 +482,63 @@ const JEV_LEVELS: [&str; 5] = [
     "Excellent: a portfolio shot with strong light, moment or emotion",
 ];
 
-fn jev_post(s: &AiSettings, body: &Value) -> anyhow::Result<Value> {
-    let base = s.jev_base.trim_end_matches('/');
-    post(
-        &format!("{base}/systemone"),
-        &[("Authorization", format!("Bearer {}", s.jev_key.trim())), ("TypeSafe-Danger-Zone-Images", "true".into())],
-        body,
-    )
+/// One piece of what Jev looks at.
+pub enum Part<'a> {
+    Text(String),
+    Jpeg(&'a [u8]),
 }
 
-fn jev_asset(img: &[u8]) -> Value {
-    json!({"type": "image", "format": "jpeg", "data_base64": base64::engine::general_purpose::STANDARD.encode(img)})
-}
-
-/// Placeholder for photo `i`; unlikely to occur in any text, as the API substitutes it everywhere.
+/// Placeholder for image `i` (TypeSafe API); unlikely to occur in any text, as it is substituted everywhere.
 fn jev_key(i: usize) -> String {
     format!("stillscraft-photo-{}-{:08x}", i + 1, 0x5f3759dfu32.wrapping_mul(i as u32 + 1))
 }
+
+/// Ask Jev `questions` about `parts`, through TypeSafe's own API or OpenRouter; returns `answers`.
+pub fn jev_ask(s: &AiSettings, parts: &[Part], questions: Value) -> anyhow::Result<(Value, String)> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let model = s.jev_model_for_host().to_string();
+    let v = match s.jev_host {
+        JevHost::TypeSafe => {
+            let mut state = Vec::new();
+            let mut assets = serde_json::Map::new();
+            let mut n = 0;
+            for p in parts {
+                match p {
+                    Part::Text(t) => state.push(Value::String(t.clone())),
+                    Part::Jpeg(img) => {
+                        let k = jev_key(n);
+                        n += 1;
+                        assets.insert(k.clone(), json!({"type": "image", "format": "jpeg", "data_base64": b64.encode(img)}));
+                        state.push(Value::String(k));
+                    }
+                }
+            }
+            let state = if state.len() == 1 { state.pop().unwrap() } else { Value::Array(state) };
+            let body = json!({"model": model, "state": state, "questions": questions, "assets": assets});
+            let base = s.jev_base.trim_end_matches('/');
+            post(
+                &format!("{base}/systemone"),
+                &[("Authorization", format!("Bearer {}", s.jev_key.trim())), ("TypeSafe-Danger-Zone-Images", "true".into())],
+                &body,
+            )?
+        }
+        JevHost::OpenRouter => {
+            let state: Vec<Value> = parts
+                .iter()
+                .map(|p| match p {
+                    Part::Text(t) => Value::String(t.clone()),
+                    Part::Jpeg(img) => json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", b64.encode(img))}}),
+                })
+                .collect();
+            let body = json!({"model": model, "state": state, "questions": questions});
+            post(OPENROUTER_DECISIONS, &[("Authorization", format!("Bearer {}", s.openrouter_key.trim()))], &body)?
+        }
+    };
+    let used = v["model"].as_str().unwrap_or(&model).to_string();
+    Ok((v["answers"].clone(), used))
+}
+
+const OPENROUTER_DECISIONS: &str = "https://openrouter.ai/api/alpha/decisions";
 
 fn jev_taste(taste: &str) -> String {
     if taste.trim().is_empty() { String::new() } else { format!(" The photographer's preferences: {}", taste.trim()) }
@@ -435,53 +575,44 @@ pub fn jev_verdict(answers: &Value, model: &str) -> Option<Verdict> {
 /// level (score). For a burst, one more request asks which frame is best; only that one stays a pick.
 fn judge_jev(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Verdict>>> {
     let taste = jev_taste(&s.taste);
-    let model = s.jev_model.trim();
     let mut out = Vec::with_capacity(images.len());
     for img in images {
-        let k = jev_key(0);
-        let body = json!({
-            "model": model,
-            "state": k,
-            "questions": {
-                "verdict": {
-                    "type": "choice",
-                    "instructions": format!("You are culling a photo shoot. Should this photo be kept?{taste}"),
-                    "criteria": {
-                        "pick": "Keep: in focus, well exposed and worth showing",
-                        "maybe": "Usable but not special",
-                        "reject": "Discard: blurry, missed focus, badly exposed, eyes closed or a failed shot"
-                    }
-                },
-                "quality": {
-                    "type": "score",
-                    "instructions": format!("Rate the overall technical and artistic quality of this photo.{taste}"),
-                    "criteria": JEV_LEVELS
+        let questions = json!({
+            "verdict": {
+                "type": "choice",
+                "instructions": format!("You are culling a photo shoot. Should this photo be kept?{taste}"),
+                "criteria": {
+                    "pick": "Keep: in focus, well exposed and worth showing",
+                    "maybe": "Usable but not special",
+                    "reject": "Discard: blurry, missed focus, badly exposed, eyes closed or a failed shot"
                 }
             },
-            "assets": {k: jev_asset(img)}
+            "quality": {
+                "type": "score",
+                "instructions": format!("Rate the overall technical and artistic quality of this photo.{taste}"),
+                "criteria": JEV_LEVELS
+            }
         });
-        let v = jev_post(s, &body)?;
-        let used = v["model"].as_str().unwrap_or(model).to_string();
-        out.push(jev_verdict(&v["answers"], &used));
+        let (answers, used) = jev_ask(s, &[Part::Jpeg(img)], questions)?;
+        out.push(jev_verdict(&answers, &used));
     }
     if images.len() > 1 {
-        let keys: Vec<String> = (0..images.len()).map(jev_key).collect();
-        let criteria: serde_json::Map<String, Value> = keys.iter().enumerate().map(|(i, k)| (format!("photo_{}", i + 1), Value::String(k.clone()))).collect();
-        let assets: serde_json::Map<String, Value> = keys.iter().zip(images).map(|(k, img)| (k.clone(), jev_asset(img))).collect();
-        let body = json!({
-            "model": model,
-            "state": keys,
-            "questions": {
-                "best": {
-                    "type": "choice",
-                    "instructions": format!("These photos are a burst of the same scene. Which one is the best frame (sharpest subject, best moment and expression)?{taste}"),
-                    "criteria": criteria
-                }
-            },
-            "assets": assets
+        let mut parts = Vec::new();
+        let mut criteria = serde_json::Map::new();
+        for (i, img) in images.iter().enumerate() {
+            parts.push(Part::Text(format!("Photo {}:", i + 1)));
+            parts.push(Part::Jpeg(img));
+            criteria.insert(format!("photo_{}", i + 1), Value::String(format!("Photo {}", i + 1)));
+        }
+        let questions = json!({
+            "best": {
+                "type": "choice",
+                "instructions": format!("These photos are a burst of the same scene. Which one is the best frame (sharpest subject, best moment and expression)?{taste}"),
+                "criteria": criteria
+            }
         });
-        let v = jev_post(s, &body)?;
-        if let Some(best) = v.pointer("/answers/best/choice").and_then(|c| c.as_str()).and_then(|c| c.strip_prefix("photo_")).and_then(|n| n.parse::<usize>().ok()) {
+        let (answers, _) = jev_ask(s, &parts, questions)?;
+        if let Some(best) = answers.pointer("/best/choice").and_then(|c| c.as_str()).and_then(|c| c.strip_prefix("photo_")).and_then(|n| n.parse::<usize>().ok()) {
             for (i, o) in out.iter_mut().enumerate() {
                 let Some(o) = o else { continue };
                 if i + 1 == best {
@@ -495,6 +626,56 @@ fn judge_jev(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Ve
                 }
             }
         }
+    }
+    Ok(out)
+}
+
+/// The questions Jev answers for a guided auto edit: which way each setting should move.
+const EDIT_QUESTIONS: [(crate::auto::Knob, &str, &str, &str); 9] = {
+    use crate::auto::Knob::*;
+    [
+        (Exposure, "Should the overall brightness of this photo change?", "Brighter: the photo looks too dark", "Darker: the photo looks too bright or washed out"),
+        (Contrast, "Should the contrast of this photo change?", "More contrast: it looks flat or hazy", "Less contrast: it looks harsh"),
+        (Highlights, "Should the brightest areas (sky, lights, bright skin) change?", "Brighter: highlights look dull", "Recover: bright areas are blown out or too bright"),
+        (Shadows, "Should the dark areas change?", "Lift: detail is lost in dark areas", "Deepen: shadows look grey and weak"),
+        (Whites, "Should the white point change?", "Brighter whites: the brightest tones look grey", "Lower whites: whites are clipping"),
+        (Blacks, "Should the black point change?", "Lift blacks: for a softer, faded look", "Deeper blacks: blacks look milky"),
+        (Temperature, "Should the colour temperature change?", "Warmer: the photo looks too blue or cold", "Cooler: the photo looks too yellow or orange"),
+        (Vibrance, "Should the colours be more or less intense?", "More vivid: colours look dull", "More muted: colours look oversaturated"),
+        (Clarity, "Should mid-tone local contrast (clarity) change?", "More clarity: textures and edges look soft", "Less clarity: it looks crunchy or over-processed"),
+    ]
+};
+
+/// Ask Jev which way each setting should go for this rendered photo (JPEG).
+pub fn jev_edit_directions(s: &AiSettings, jpeg: &[u8]) -> anyhow::Result<Vec<(crate::auto::Knob, crate::auto::Dir, f32)>> {
+    use crate::auto::Dir;
+    let taste = jev_taste(&s.taste);
+    let mut questions = serde_json::Map::new();
+    for (i, (_, q, up, down)) in EDIT_QUESTIONS.iter().enumerate() {
+        questions.insert(
+            format!("k{i}"),
+            json!({
+                "type": "choice",
+                "instructions": format!("You are a photo editor improving this photo. {q}{taste}"),
+                "criteria": {"up": up, "down": down, "keep": "Keep: it already looks right"}
+            }),
+        );
+    }
+    let (answers, _) = jev_ask(s, &[Part::Jpeg(jpeg)], Value::Object(questions))?;
+    let mut out = Vec::new();
+    for (i, (k, ..)) in EDIT_QUESTIONS.iter().enumerate() {
+        let a = &answers[format!("k{i}")];
+        let dir = match a["choice"].as_str() {
+            Some("up") => Dir::Up,
+            Some("down") => Dir::Down,
+            Some(_) => Dir::Keep,
+            None => continue,
+        };
+        let conf = a["confidence"].as_f64().unwrap_or(0.7) as f32;
+        out.push((*k, dir, conf));
+    }
+    if out.is_empty() {
+        anyhow::bail!("Jev gave no answers");
     }
     Ok(out)
 }
@@ -526,6 +707,8 @@ pub struct Progress {
     pub done: usize,
     pub results: Vec<(usize, Verdict)>,
     pub errors: Vec<String>,
+    /// Why the run stopped early (out of credits).
+    pub stopped: Option<String>,
     pub finished: bool,
 }
 
@@ -560,7 +743,16 @@ pub fn spawn(groups: Vec<Vec<Item>>, s: AiSettings, progress: Arc<Mutex<Progress
                                 }
                             }
                         }
-                        Err(e) => p.errors.push(format!("{}: {e:#}", group[0].primary.display())),
+                        Err(e) => {
+                            if let Some(c) = e.downcast_ref::<OutOfCredits>() {
+                                // one clear message, and stop sending the rest
+                                if !cancel.swap(true, Ordering::Relaxed) {
+                                    p.stopped = Some(format!("Stopped: the provider says you are out of credits or quota ({c}). Photos judged so far are kept."));
+                                }
+                            } else {
+                                p.errors.push(format!("{}: {e:#}", group[0].primary.display()));
+                            }
+                        }
                     }
                     drop(p);
                     repaint();
@@ -652,5 +844,53 @@ mod tests {
         assert_eq!((images, auth.as_str(), model.as_str()), (2, "authorization: bearer sk-test", "vision-x"));
         assert_eq!(out[0].as_ref().unwrap().flag(), Some(crate::sidecar::Flag::Reject));
         assert_eq!(out[1].as_ref().unwrap().stars(), 4);
+    }
+
+    /// Jev edit directions through a local stand-in for TypeSafe's API.
+    #[test]
+    fn jev_edit_directions_parse() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let (mut len, mut line, mut images_header) = (0usize, String::new(), false);
+            loop {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                let l = line.to_ascii_lowercase();
+                if let Some(v) = l.strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                images_header |= l.starts_with("typesafe-danger-zone-images: true");
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let key = req["state"].as_str().unwrap().to_string();
+            assert!(req["assets"][&key]["data_base64"].is_string());
+            let n = req["questions"].as_object().unwrap().len();
+            let resp = json!({"model": "jev-1.14.0", "answers": {
+                "k0": {"type": "choice", "choice": "up", "confidence": 0.8},
+                "k6": {"type": "choice", "choice": "down", "confidence": 0.6},
+                "k7": {"type": "choice", "choice": "keep", "confidence": 0.9}
+            }})
+            .to_string();
+            write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len()).unwrap();
+            (images_header, n)
+        });
+        let s = AiSettings { provider: Provider::Jev, jev_key: "k".into(), jev_base: format!("http://127.0.0.1:{port}/v1"), ..Default::default() };
+        let dirs = jev_edit_directions(&s, &[0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+        let (hdr, n) = server.join().unwrap();
+        assert!(hdr && n == 9);
+        use crate::auto::{Dir, Knob};
+        assert_eq!(dirs.len(), 3);
+        assert_eq!((dirs[0].0, dirs[0].1), (Knob::Exposure, Dir::Up));
+        assert_eq!((dirs[1].0, dirs[1].1), (Knob::Temperature, Dir::Down));
+        assert_eq!(dirs[2].1, Dir::Keep);
     }
 }
