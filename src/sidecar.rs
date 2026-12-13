@@ -197,6 +197,14 @@ impl Sidecar {
         self.doc.insert("label".into(), l.name().map(|n| json!(n)).unwrap_or(Value::Null));
     }
 
+    /// Keywords (photo-studio calls them tags).
+    pub fn tags(&self) -> Vec<String> {
+        self.doc.get("tags").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    }
+    pub fn set_tags(&mut self, tags: &[String]) {
+        self.doc.insert("tags".into(), json!(tags));
+    }
+
     pub fn active_name(&self) -> String {
         self.doc.get("active").and_then(|v| v.as_str()).unwrap_or("default").to_string()
     }

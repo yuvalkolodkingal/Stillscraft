@@ -35,6 +35,12 @@ pub struct Entry {
     pub suggestion: Option<crate::cull::Suggestion>,
     /// Verdict from the AI cull, if it has been run on this photo.
     pub ai: Option<crate::ai_cull::Verdict>,
+    /// Smart cull assessment (score, group, problems).
+    pub assess: Option<crate::cull::Assessment>,
+    /// People in this photo (ids into `Library::people`).
+    pub people: Vec<usize>,
+    /// Keywords (shared with photo-studio's `tags`).
+    pub keywords: Vec<String>,
 }
 
 impl Entry {
@@ -105,7 +111,23 @@ pub fn build_entries(files: Vec<PathBuf>, first_id: usize) -> Vec<Entry> {
         let jpgs: Vec<_> = files.iter().filter(|f| is_jpeg(f)).cloned().collect();
         let mut used: Vec<PathBuf> = Vec::new();
         let push = |primary: PathBuf, companion: Option<PathBuf>, out: &mut Vec<Entry>| {
-            let sc = Sidecar::load(&primary).unwrap_or_else(|_| Sidecar::new_default(&primary));
+            let had_sidecar = crate::sidecar::sidecar_path(&primary).exists();
+            let mut sc = Sidecar::load(&primary).unwrap_or_else(|_| Sidecar::new_default(&primary));
+            // first time we see a RAW that Lightroom / Capture One rated: take over their rating
+            if !had_sidecar
+                && kind_of(&primary) == Some(Kind::Raw)
+                && let Some((r, label, kw)) = crate::xmp::read(&primary)
+            {
+                if r < 0 {
+                    sc.set_flag(Flag::Reject, "user");
+                } else {
+                    sc.set_rating(r.min(5) as u8);
+                }
+                if let Some(l) = label.and_then(|l| Label::ALL.into_iter().find(|x| x.name().is_some_and(|n| n.eq_ignore_ascii_case(&l)))) {
+                    sc.set_label(l);
+                }
+                sc.set_tags(&kw);
+            }
             let (mtime, size) = file_info(&primary);
             let edited = !crate::edits::Edits::from_stack(&sc.stack()).0.is_default();
             out.push(Entry {
@@ -127,6 +149,9 @@ pub fn build_entries(files: Vec<PathBuf>, first_id: usize) -> Vec<Entry> {
                 burst: 0,
                 suggestion: None,
                 ai: crate::ai_cull::read_stored(&sc),
+                assess: None,
+                people: Vec::new(),
+                keywords: sc.tags(),
             });
         };
         if raws.len() == 1 && jpgs.len() == 1 {
@@ -151,6 +176,8 @@ pub enum SortBy {
     CaptureTime,
     Name,
     Rating,
+    /// grouped by the main person in the photo
+    Person,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +189,45 @@ pub enum FlagFilter {
     Rejects,
 }
 
+/// Aftershoot-style buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bucket {
+    All,
+    Selected,
+    Highlights,
+    ClosedEyes,
+    Blurry,
+    Duplicates,
+    People,
+}
+
+impl Bucket {
+    pub const ALL: [Bucket; 7] = [Bucket::All, Bucket::Selected, Bucket::Highlights, Bucket::ClosedEyes, Bucket::Blurry, Bucket::Duplicates, Bucket::People];
+    pub fn name(self) -> &'static str {
+        match self {
+            Bucket::All => "All",
+            Bucket::Selected => "Selected",
+            Bucket::Highlights => "Highlights",
+            Bucket::ClosedEyes => "Closed eyes",
+            Bucket::Blurry => "Blurry",
+            Bucket::Duplicates => "Duplicates",
+            Bucket::People => "People",
+        }
+    }
+    pub fn matches(self, e: &Entry) -> bool {
+        let a = e.assess.as_ref();
+        match self {
+            Bucket::All => true,
+            Bucket::Selected => e.flag == Flag::Pick,
+            Bucket::Highlights => e.flag == Flag::Pick && e.rating == 5,
+            Bucket::ClosedEyes => a.is_some_and(|a| a.closed_eyes),
+            Bucket::Blurry => a.is_some_and(|a| a.blurry),
+            Bucket::Duplicates => a.is_some_and(|a| a.duplicate()),
+            Bucket::People => e.metrics.as_ref().is_some_and(|m| !m.faces.is_empty()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Filter {
     pub flag: FlagFilter,
@@ -170,16 +236,31 @@ pub struct Filter {
     pub folder: Option<PathBuf>,
     pub text: String,
     pub edited_only: bool,
+    pub bucket: Bucket,
+    /// only photos with this person (by name when named, so merged people match too)
+    pub person: Option<(usize, Option<String>)>,
 }
 
 impl Default for Filter {
     fn default() -> Self {
-        Filter { flag: FlagFilter::All, min_rating: 0, label: None, folder: None, text: String::new(), edited_only: false }
+        Filter { flag: FlagFilter::All, min_rating: 0, label: None, folder: None, text: String::new(), edited_only: false, bucket: Bucket::All, person: None }
     }
 }
 
 impl Filter {
     pub fn matches(&self, e: &Entry) -> bool {
+        self.matches_with(e, &[])
+    }
+
+    pub fn matches_with(&self, e: &Entry, people: &[crate::people::Person]) -> bool {
+        if let Some((id, name)) = &self.person {
+            let hit = e.people.iter().any(|p| {
+                *p == *id || name.is_some() && people.get(*p).is_some_and(|pp| pp.name.is_some() && pp.name == *name)
+            });
+            if !hit {
+                return false;
+            }
+        }
         let flag_ok = match self.flag {
             FlagFilter::All => true,
             FlagFilter::Picks => e.flag == Flag::Pick,
@@ -192,7 +273,11 @@ impl Filter {
             && self.label.is_none_or(|l| e.label == l)
             && self.folder.as_ref().is_none_or(|f| e.primary.starts_with(f))
             && (!self.edited_only || e.edited)
-            && (self.text.is_empty() || e.name.to_lowercase().contains(&self.text.to_lowercase()))
+            && self.bucket.matches(e)
+            && (self.text.is_empty() || {
+                let t = self.text.to_lowercase();
+                e.name.to_lowercase().contains(&t) || e.keywords.iter().any(|k| k.to_lowercase().contains(&t))
+            })
     }
 }
 
@@ -212,6 +297,10 @@ pub struct Library {
     pub entries: Vec<Entry>,
     by_id: HashMap<usize, usize>,
     next_id: usize,
+    /// What was learned from your own picks and rejects.
+    pub style: crate::cull::Style,
+    pub people: Vec<crate::people::Person>,
+    pub people_db: crate::people::PeopleDb,
 }
 
 impl Library {
@@ -250,6 +339,15 @@ impl Library {
             SortBy::CaptureTime => self.entries.sort_by(|a, b| a.time_key().cmp(&b.time_key()).then_with(|| a.name.cmp(&b.name))),
             SortBy::Name => self.entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             SortBy::Rating => self.entries.sort_by(|a, b| b.rating.cmp(&a.rating).then_with(|| a.time_key().cmp(&b.time_key()))),
+            SortBy::Person => {
+                self.update_people();
+                // most photographed people first, photos without people last, then by time
+                self.entries.sort_by(|a, b| {
+                    let ka = a.people.first().copied().unwrap_or(usize::MAX);
+                    let kb = b.people.first().copied().unwrap_or(usize::MAX);
+                    ka.cmp(&kb).then_with(|| a.time_key().cmp(&b.time_key()))
+                })
+            }
         }
         self.reindex();
         self.regroup();
@@ -258,13 +356,43 @@ impl Library {
     /// Recompute bursts (1 s gap) and reject suggestions in the current order.
     pub fn regroup(&mut self) {
         let times: Vec<Option<i64>> = self.entries.iter().map(|e| e.meta.as_ref().and_then(|m| m.time_ms)).collect();
-        let groups = crate::cull::bursts(&times, 1000);
-        let metrics: Vec<Option<Metrics>> = self.entries.iter().map(|e| e.metrics).collect();
-        let sugg = crate::cull::suggest(&metrics, &groups);
-        for ((e, g), s) in self.entries.iter_mut().zip(groups).zip(sugg) {
-            e.burst = g;
-            e.suggestion = s;
+        let metrics: Vec<Option<Metrics>> = self.entries.iter().map(|e| e.metrics.clone()).collect();
+        let assess = crate::cull::assess(&metrics, &times, &self.style);
+        let fallback = crate::cull::bursts(&times, 1000);
+        for ((e, a), g) in self.entries.iter_mut().zip(assess).zip(fallback) {
+            e.burst = a.as_ref().map(|a| a.group).unwrap_or(1_000_000 + g);
+            e.suggestion = a.as_ref().filter(|a| a.reject()).map(|a| crate::cull::Suggestion { reject: true, reason: a.reasons.join("; ") });
+            e.assess = a;
         }
+        self.update_people();
+    }
+
+    /// Recognise people across the library (faces from the thumbnail analysis).
+    pub fn update_people(&mut self) {
+        let mut faces: Vec<(usize, usize, &[f32], f32)> = Vec::new();
+        for e in &self.entries {
+            if let Some(m) = &e.metrics {
+                for (i, f) in m.faces.iter().enumerate() {
+                    if !f.embed.is_empty() {
+                        faces.push((e.id, i, f.embed.as_slice(), f.area()));
+                    }
+                }
+            }
+        }
+        let (people, assign) = crate::people::cluster(&faces, &self.people_db);
+        let mut per: HashMap<usize, Vec<usize>> = HashMap::new();
+        for ((eid, ..), a) in faces.iter().zip(assign) {
+            if let Some(k) = a {
+                let v = per.entry(*eid).or_default();
+                if !v.contains(&k) {
+                    v.push(k);
+                }
+            }
+        }
+        for e in &mut self.entries {
+            e.people = per.remove(&e.id).unwrap_or_default();
+        }
+        self.people = people;
     }
 
     /// Burst position (1-based) and size, when the photo is part of a burst.
@@ -333,13 +461,21 @@ impl Library {
 }
 
 /// Write rating, flag and label into the sidecar of every file of the photo.
+/// Also write ratings, labels and rejects to `.xmp` sidecars next to RAW files, which Lightroom,
+/// Capture One, darktable and Bridge read.
+pub static WRITE_XMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub fn write_state(e: &Entry) -> anyhow::Result<()> {
     for f in e.files() {
         let mut sc = Sidecar::load(f)?;
         sc.set_rating(e.rating);
         sc.set_flag(e.flag, e.flag_source.as_deref().unwrap_or("user"));
         sc.set_label(e.label);
+        sc.set_tags(&e.keywords);
         sc.save(f)?;
+    }
+    if WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed) && e.kind == Kind::Raw {
+        crate::xmp::write(&e.primary, e.rating, e.flag, e.label, &e.keywords)?;
     }
     Ok(())
 }

@@ -31,9 +31,10 @@ impl StillscraftApp {
                     SortBy::CaptureTime => "Capture time",
                     SortBy::Name => "File name",
                     SortBy::Rating => "Rating",
+                    SortBy::Person => "People",
                 })
                 .show_ui(ui, |ui| {
-                    for (s, n) in [(SortBy::CaptureTime, "Capture time"), (SortBy::Name, "File name"), (SortBy::Rating, "Rating")] {
+                    for (s, n) in [(SortBy::CaptureTime, "Capture time"), (SortBy::Name, "File name"), (SortBy::Rating, "Rating"), (SortBy::Person, "People")] {
                         if ui.selectable_value(&mut self.sort, s, n).clicked() {
                             self.lib.sort(self.sort);
                             self.order_dirty = true;
@@ -176,13 +177,50 @@ impl StillscraftApp {
             self.order_dirty = true;
         }
         ui.separator();
-        ui.label(RichText::new("CULL ASSIST").small().strong());
-        let n_sugg = self.order.iter().filter(|id| self.lib.get(**id).is_some_and(|e| e.flag == Flag::None && e.suggestion.is_some())).count();
-        ui.label(format!("{n_sugg} unflagged photos look like rejects (soft burst frames, blur, blown or black frames)."));
-        if ui.add_enabled(n_sugg > 0, egui::Button::new("Mark suggested rejects")).clicked() {
-            self.apply_suggestions();
+        ui.label(RichText::new("BUCKETS").small().strong());
+        let before_b = self.filter.bucket;
+        ui.horizontal_wrapped(|ui| {
+            for b in crate::library::Bucket::ALL {
+                let n = self.lib.entries.iter().filter(|e| b.matches(e)).count();
+                let label = if b == crate::library::Bucket::All { b.name().to_string() } else { format!("{} {n}", b.name()) };
+                ui.selectable_value(&mut self.filter.bucket, b, label);
+            }
+        });
+        if self.filter.bucket != before_b {
+            self.order_dirty = true;
         }
-        ui.label(RichText::new("Your own flags are never changed. Ctrl+Z undoes.").weak().small());
+        ui.separator();
+        self.people_panel(ui);
+        ui.separator();
+        ui.label(RichText::new("SMART CULL").small().strong());
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.cull.use_target, "Keep about");
+            ui.add_enabled(self.cull.use_target, egui::DragValue::new(&mut self.cull.target).range(1..=10_000).suffix(" photos"));
+        });
+        ui.add_enabled_ui(!self.cull.use_target, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Lenient");
+                ui.add(egui::Slider::new(&mut self.cull.selectivity, 0.0..=1.0).show_value(false));
+                ui.label("Strict");
+            });
+        });
+        if ui
+            .button("Run smart cull")
+            .on_hover_text("Picks the best frame of each group, makes the top ones highlights (5 stars), rejects blurry, closed-eye, badly exposed and duplicate frames. Your own flags are never changed.")
+            .clicked()
+        {
+            self.smart_cull();
+        }
+        let mine = self.lib.entries.iter().filter(|e| e.flag != Flag::None && e.flag_source.as_deref().is_none_or(|s| s == "user")).count();
+        ui.horizontal(|ui| {
+            if ui.button("Learn from my picks").on_hover_text(format!("{mine} photos flagged by you")).clicked() {
+                self.learn_style();
+            }
+            if self.lib.style.samples > 0 {
+                ui.label(RichText::new(format!("learned from {}", self.lib.style.samples)).weak().small());
+            }
+        });
+        ui.label(RichText::new("Ctrl+Z undoes a cull.").weak().small());
         ui.separator();
         self.ai_panel(ui);
     }
@@ -222,6 +260,40 @@ impl StillscraftApp {
                 ui.label(RichText::new(&v.reason).weak());
             });
         }
+        if let Some(a) = &e.assess {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Score {}", a.score)).strong());
+                if a.group_size > 1 {
+                    ui.label(RichText::new(if a.best_in_group { format!("best of {} similar", a.group_size) } else { format!("1 of {} similar", a.group_size) }).weak());
+                }
+            });
+        }
+        if let Some(m) = &e.metrics
+            && !m.faces.is_empty()
+        {
+            // face zoom: every face, cropped from the loupe image, with its eyes and focus
+            let tex = self.loupe.get(&e.id).map(|(t, _)| t.id()).or_else(|| self.thumbs.get(&e.id).map(|t| t.id()));
+            ui.label(RichText::new(format!("Faces ({})", m.faces.len())).strong());
+            ui.horizontal_wrapped(|ui| {
+                for f in m.faces.iter().take(8) {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 86.0), Sense::hover());
+                    let pad = 0.25;
+                    let (x0, y0) = ((f.rect[0] - f.rect[2] * pad).max(0.0), (f.rect[1] - f.rect[3] * pad).max(0.0));
+                    let (x1, y1) = ((f.rect[0] + f.rect[2] * (1.0 + pad)).min(1.0), (f.rect[1] + f.rect[3] * (1.0 + pad)).min(1.0));
+                    let img_r = Rect::from_min_size(rect.min, vec2(72.0, 72.0));
+                    if let Some(t) = tex {
+                        ui.painter().image(t, img_r, Rect::from_min_max(pos2(x0, y0), pos2(x1, y1)), Color32::WHITE);
+                    }
+                    let (txt, col) = match f.eyes_open {
+                        Some(_) if f.eyes_closed() => ("eyes closed", Color32::from_rgb(240, 110, 90)),
+                        Some(_) => ("eyes open", Color32::from_rgb(130, 220, 130)),
+                        None => ("too small", Color32::GRAY),
+                    };
+                    ui.painter().text(pos2(rect.center().x, rect.max.y), egui::Align2::CENTER_BOTTOM, txt, egui::FontId::proportional(11.0), col);
+                    resp.on_hover_text(format!("focus {:.0}", f.sharp));
+                }
+            });
+        }
         if let Some((i, n)) = self.lib.burst_of(e.id) {
             ui.label(format!("Burst: frame {i} of {n}"));
         }
@@ -252,7 +324,7 @@ impl StillscraftApp {
                 .entries
                 .iter()
                 .filter(|o| o.burst == e.burst)
-                .filter_map(|o| o.metrics.map(|m| m.sharp_peak))
+                .filter_map(|o| o.metrics.as_ref().map(|m| m.sharp_peak))
                 .fold(m.sharp_peak, f32::max);
             let rel = if best > 0.0 { m.sharp_peak / best } else { 1.0 };
             ui.add(egui::ProgressBar::new(rel.clamp(0.0, 1.0)).text(format!("detail {:.0}% of the sharpest in its burst", rel * 100.0)));
@@ -528,7 +600,12 @@ impl StillscraftApp {
     /// so 100 % on one shows the same spot on all — the quickest way to pick the sharpest of a burst.
     pub(super) fn survey(&mut self, ui: &mut Ui) {
         let mut ids: Vec<usize> = if self.selection.len() > 1 {
-            self.order.iter().filter(|i| self.selection.contains(i)).copied().take(9).collect()
+            self.order.iter().filter(|i| self.selection.contains(i)).copied().take(16).collect()
+        } else if let Some(g) = self.cursor.and_then(|c| self.lib.get(c)).map(|e| e.burst)
+            && self.order.iter().filter(|i| self.lib.get(**i).is_some_and(|e| e.burst == g)).count() > 1
+        {
+            // the whole group of near-identical frames, like Aftershoot's group view
+            self.order.iter().filter(|i| self.lib.get(**i).is_some_and(|e| e.burst == g)).copied().take(16).collect()
         } else {
             let i = self.cursor_index().unwrap_or(0);
             self.order.iter().skip(i).take(2).copied().collect()
@@ -566,6 +643,88 @@ impl StillscraftApp {
     }
 
     /// Ask the workers for what the current view needs, most urgent first.
+    /// Faces recognised across the library: click to show that person's photos, name them once.
+    fn people_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("PEOPLE").small().strong());
+            if self.filter.person.is_some() && ui.small_button("show everyone").clicked() {
+                self.filter.person = None;
+                self.order_dirty = true;
+            }
+        });
+        let people: Vec<crate::people::Person> = self.lib.people.iter().filter(|p| p.photos >= 2 || p.name.is_some()).take(30).cloned().collect();
+        if people.is_empty() {
+            ui.label(RichText::new("People appear here once faces are found in two or more photos.").weak().small());
+            return;
+        }
+        self.people_covers = people.iter().map(|p| p.cover.0).collect();
+        egui::ScrollArea::vertical().id_salt("people").max_height(220.0).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for p in &people {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(62.0, 80.0), Sense::click());
+                    let face_r = Rect::from_min_size(rect.min + vec2(3.0, 0.0), vec2(56.0, 56.0));
+                    let selected = self.filter.person.as_ref().is_some_and(|f| f.0 == p.id);
+                    let painter = ui.painter();
+                    painter.rect_filled(face_r, 28.0, Color32::from_gray(50));
+                    if let (Some(tex), Some(f)) = (self.thumbs.get(&p.cover.0), self.lib.get(p.cover.0).and_then(|e| e.metrics.as_ref()).and_then(|m| m.faces.get(p.cover.1))) {
+                        let pad = 0.15;
+                        let uv = Rect::from_min_max(
+                            pos2((f.rect[0] - f.rect[2] * pad).max(0.0), (f.rect[1] - f.rect[3] * pad).max(0.0)),
+                            pos2((f.rect[0] + f.rect[2] * (1.0 + pad)).min(1.0), (f.rect[1] + f.rect[3] * (1.0 + pad)).min(1.0)),
+                        );
+                        painter.image(tex.id(), face_r, uv, Color32::WHITE);
+                    } else if let Some(e) = self.lib.get(p.cover.0) {
+                        // ask for the thumbnail so the face can be shown
+                        let j = self.job(e, JobKind::Thumb);
+                        self.pool.request(j, 500);
+                    }
+                    if selected {
+                        painter.rect_stroke(face_r, 4.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
+                    }
+                    let label = p.name.clone().unwrap_or_else(|| format!("Person {}", p.id + 1));
+                    let short: String = label.chars().take(10).collect();
+                    painter.text(pos2(rect.center().x, face_r.max.y + 3.0), egui::Align2::CENTER_TOP, short, egui::FontId::proportional(11.0), Color32::LIGHT_GRAY);
+                    painter.text(face_r.right_top(), egui::Align2::RIGHT_TOP, format!("{}", p.photos), egui::FontId::proportional(10.0), Color32::from_rgb(240, 200, 80));
+                    let resp = resp.on_hover_text(format!("{label}: {} photos. Click to show, right-click to name.", p.photos));
+                    if resp.clicked() {
+                        self.filter.person = if selected { None } else { Some((p.id, p.name.clone())) };
+                        self.order_dirty = true;
+                    }
+                    if resp.secondary_clicked() {
+                        self.renaming = Some((p.id, p.name.clone().unwrap_or_default()));
+                    }
+                }
+            });
+        });
+        if let Some((id, mut name)) = self.renaming.take() {
+            let mut done = false;
+            let mut keep = true;
+            ui.horizontal(|ui| {
+                ui.label("Name:");
+                let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(110.0));
+                r.request_focus();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) || ui.small_button("Save").clicked() {
+                    done = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    keep = false;
+                }
+            });
+            if done {
+                if let Some(p) = self.lib.people.get(id) {
+                    let c = p.centroid.clone();
+                    self.lib.people_db.set_name(&c, &name);
+                    let _ = self.lib.people_db.save();
+                    self.lib.update_people();
+                    self.order_dirty = true;
+                    self.toast(format!("Named {name}"));
+                }
+            } else if keep {
+                self.renaming = Some((id, name));
+            }
+        }
+    }
+
     pub(super) fn prefetch(&mut self) {
         let Some(ci) = self.cursor_index() else { return };
         let near: Vec<(usize, i64)> = [0isize, 1, -1, 2, 3, -2]

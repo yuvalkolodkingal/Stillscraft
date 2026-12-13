@@ -110,6 +110,16 @@ pub struct StillscraftApp {
     /// `STILLSCRAFT_VIEW=loupe|compare|develop` opens that view once photos are loaded.
     start_view: Option<View>,
     ai: ai::AiUi,
+    cull: CullUi,
+    /// photos whose thumbnails show a person's face in the People list
+    people_covers: HashSet<usize>,
+    renaming: Option<(usize, String)>,
+}
+
+struct CullUi {
+    selectivity: f32,
+    use_target: bool,
+    target: usize,
 }
 
 fn to_color_image(img: &image::RgbImage) -> ColorImage {
@@ -206,7 +216,12 @@ impl StillscraftApp {
                 _ => None,
             },
             ai: ai::AiUi::default(),
+            cull: CullUi { selectivity: 0.5, use_target: false, target: 50 },
+            people_covers: HashSet::new(),
+            renaming: None,
         };
+        app.lib.style = crate::cull::Style::load();
+        app.lib.people_db = crate::people::PeopleDb::load();
         // folders from the last session, plus any given on the command line
         let mut folders = persist.folders;
         for a in std::env::args().skip(1) {
@@ -298,7 +313,7 @@ impl StillscraftApp {
                         e.metrics = metrics;
                         regroup = true;
                     }
-                    if self.visible.contains(&id) || self.cursor == Some(id) {
+                    if self.visible.contains(&id) || self.cursor == Some(id) || self.people_covers.contains(&id) {
                         budget -= 1;
                         let tex = ctx.load_texture(format!("t{id}"), to_color_image(&img), tex_options());
                         self.thumbs.insert(id, tex);
@@ -357,7 +372,7 @@ impl StillscraftApp {
 
     fn rebuild_order(&mut self) {
         let old = std::mem::take(&mut self.order);
-        self.order = self.lib.entries.iter().filter(|e| self.filter.matches(e)).map(|e| e.id).collect();
+        self.order = self.lib.entries.iter().filter(|e| self.filter.matches_with(e, &self.lib.people)).map(|e| e.id).collect();
         self.order_dirty = false;
         let set: HashSet<usize> = self.order.iter().copied().collect();
         self.selection.retain(|id| set.contains(id));
@@ -463,6 +478,82 @@ impl StillscraftApp {
             let errs = self.lib.restore(&changes);
             self.order_dirty = true;
             self.toast(if errs.is_empty() { if redo { "Redone" } else { "Undone" }.to_string() } else { errs[0].clone() });
+        }
+    }
+
+    /// Smart cull over the photos shown: picks the best frame of each group, marks highlights
+    /// (pick + 5 stars), rejects blurry, closed-eye, badly exposed and duplicate frames. Photos you
+    /// flagged yourself are never touched.
+    fn smart_cull(&mut self) {
+        let ids: Vec<usize> = self.order.clone();
+        let assess: Vec<Option<crate::cull::Assessment>> = ids.iter().map(|id| self.lib.get(*id).and_then(|e| e.assess.clone())).collect();
+        let target = self.cull.use_target.then_some(self.cull.target);
+        let d = crate::cull::decide(&assess, self.cull.selectivity, target);
+        let mine = |e: &Entry| e.flag != Flag::None && !matches!(e.flag_source.as_deref(), Some("cull") | Some("ai"));
+        let (mut picks, mut highs, mut rejects, mut clear) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (id, dec) in ids.iter().zip(d) {
+            let Some(e) = self.lib.get(*id) else { continue };
+            if mine(e) {
+                continue;
+            }
+            match dec {
+                crate::cull::Decision::Pick => picks.push(*id),
+                crate::cull::Decision::Highlight => highs.push(*id),
+                crate::cull::Decision::Reject => rejects.push(*id),
+                crate::cull::Decision::Leave => {
+                    if e.flag != Flag::None {
+                        clear.push(*id);
+                    }
+                }
+            }
+        }
+        let mut undo = Vec::new();
+        undo.extend(self.lib.apply(&picks, None, Some((Flag::Pick, "cull")), None).0);
+        let unrated: Vec<usize> = highs.iter().copied().filter(|id| self.lib.get(*id).is_some_and(|e| e.rating == 0 || e.rating == 5)).collect();
+        undo.extend(self.lib.apply(&unrated, Some(5), Some((Flag::Pick, "cull")), None).0);
+        let rated: Vec<usize> = highs.iter().copied().filter(|id| !unrated.contains(id)).collect();
+        undo.extend(self.lib.apply(&rated, None, Some((Flag::Pick, "cull")), None).0);
+        undo.extend(self.lib.apply(&rejects, None, Some((Flag::Reject, "cull")), None).0);
+        undo.extend(self.lib.apply(&clear, None, Some((Flag::None, "cull")), None).0);
+        if !undo.is_empty() {
+            self.undo.push(undo);
+            self.redo.clear();
+        }
+        self.order_dirty = true;
+        self.toast(format!(
+            "Smart cull: {} selected ({} highlights), {} rejected (Ctrl+Z undoes)",
+            picks.len() + highs.len(),
+            highs.len(),
+            rejects.len()
+        ));
+    }
+
+    /// Learn from the picks and rejects you made yourself.
+    fn learn_style(&mut self) {
+        let mut foc: Vec<f32> = self.lib.entries.iter().filter_map(|e| e.metrics.as_ref().map(|m| m.sharp_peak)).collect();
+        foc.sort_by(|a, b| a.total_cmp(b));
+        let typical = foc.get(foc.len() / 2).copied().unwrap_or(1.0);
+        let data: Vec<([f32; 8], bool)> = self
+            .lib
+            .entries
+            .iter()
+            .filter(|e| e.flag != Flag::None && e.flag_source.as_deref().is_none_or(|s| s == "user"))
+            .filter_map(|e| {
+                let m = e.metrics.as_ref()?;
+                let rel = e.assess.as_ref().map(|a| a.rel_focus).unwrap_or(1.0);
+                Some((crate::cull::features(m, rel, typical), e.flag == Flag::Pick))
+            })
+            .collect();
+        match crate::cull::Style::train(&data) {
+            Some(st) => {
+                let n = st.samples;
+                let _ = st.save();
+                self.lib.style = st;
+                self.lib.regroup();
+                self.order_dirty = true;
+                self.toast(format!("Learned your taste from {n} of your own picks and rejects"));
+            }
+            None => self.toast("Flag at least 12 photos yourself (some picks, some rejects) first"),
         }
     }
 

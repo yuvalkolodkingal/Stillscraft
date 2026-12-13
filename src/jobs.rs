@@ -15,7 +15,7 @@ use crate::cull::Metrics;
 use crate::meta::Meta;
 
 pub const THUMB_EDGE: u32 = 384;
-const THUMB_VERSION: u32 = 2;
+const THUMB_VERSION: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum JobKind {
@@ -113,7 +113,8 @@ fn run(job: &Job) -> Done {
             }
             // analyse the camera preview (what you judge focus on), thumbnail the edit if any
             let pv = crate::formats::load_preview(&job.preview_src, 1024, false)?;
-            let metrics = crate::cull::analyze(&pv.img);
+            let mut metrics = crate::cull::analyze(&pv.img);
+            metrics.faces = crate::faces::detect(&pv.img);
             let thumb_src = if job.edited {
                 render_edited(&job.primary, 1024).unwrap_or(pv.img)
             } else {

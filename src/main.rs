@@ -7,6 +7,7 @@ mod cull;
 mod develop;
 mod edits;
 mod export;
+mod faces;
 mod formats;
 mod imgbuf;
 mod jobs;
@@ -14,9 +15,11 @@ mod library;
 mod masks;
 mod meta;
 mod ml;
+mod people;
 mod pipeline;
 mod sidecar;
 mod view;
+mod xmp;
 
 fn icon() -> egui::IconData {
     let img = image::load_from_memory(include_bytes!("../assets/stillscraft.png")).map(|i| i.into_rgba8());
