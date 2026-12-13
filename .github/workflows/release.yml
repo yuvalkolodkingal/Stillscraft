@@ -1,14 +1,39 @@
 name: Release
 
+# Publishes a release whenever the version in Cargo.toml has no release yet
+# (bump the version and push to main), or when a v* tag is pushed.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      exists: ${{ steps.v.outputs.exists }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
+    needs: check
+    if: needs.check.outputs.exists == 'false'
     strategy:
       matrix:
         include:
@@ -20,13 +45,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Linux libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+      - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Package (Linux)
         if: runner.os == 'Linux'
-        run: tar -czf ${{ matrix.archive }} -C target/release stillscraft -C ../.. README.md LICENSE
+        run: |
+          mkdir dist
+          tar -czf dist/${{ matrix.archive }} -C target/release stillscraft -C ../.. README.md LICENSE
       - name: Install packagers
         if: runner.os == 'Linux'
         uses: taiki-e/install-action@v2
@@ -37,16 +66,31 @@ jobs:
         run: |
           cargo deb --no-build
           cargo generate-rpm
-          cp target/debian/*.deb target/generate-rpm/*.rpm .
+          cp target/debian/*.deb target/generate-rpm/*.rpm dist/
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path target/release/stillscraft.exe, README.md, LICENSE -DestinationPath ${{ matrix.archive }}
+        run: |
+          New-Item -ItemType Directory dist
+          Compress-Archive -Path target/release/stillscraft.exe, README.md, LICENSE -DestinationPath dist/${{ matrix.archive }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ runner.os }}
+          path: dist/*
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
-          name: Stillscraft ${{ github.ref_name }}
+          tag_name: ${{ needs.check.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Stillscraft ${{ needs.check.outputs.tag }}
           body_path: RELEASE_NOTES.md
-          files: |
-            ${{ matrix.archive }}
-            *.deb
-            *.rpm
+          files: dist/*
