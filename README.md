@@ -65,7 +65,14 @@ image input uses Jev's image mode (`TypeSafe-Danger-Zone-Images`).
 
 ## Download
 
-Builds for Windows and Linux are attached to each [release](https://github.com/yuvalkolodkingal/stillscraft/releases).
+Every [release](https://github.com/yuvalkolodkingal/Stillscraft/releases) has:
+
+- **Windows:** `stillscraft-windows-x86_64.zip`. Unzip it and run `stillscraft.exe`.
+- **Fedora / openSUSE / RHEL:** the `.rpm`. Install it with `sudo dnf install ./stillscraft-*.x86_64.rpm`.
+- **Ubuntu / Debian / Mint:** the `.deb`. Install it with `sudo apt install ./stillscraft_*_amd64.deb`.
+- **Any Linux:** `stillscraft-linux-x86_64.tar.gz` (a single binary).
+
+The Linux builds need glibc 2.39 or newer (Fedora 40+, Ubuntu 24.04+).
 
 ## Build from source
 
@@ -73,7 +80,7 @@ Requires Rust 1.88 or newer.
 
 ```sh
 # Linux: dialog and windowing libraries
-sudo apt install libgtk-3-dev libxkbcommon-dev
+sudo apt install libxkbcommon-dev
 
 cargo build --release
 ./target/release/stillscraft ~/Pictures/trip

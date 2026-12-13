@@ -5,8 +5,32 @@ edition = "2024"
 rust-version = "1.88"
 license = "AGPL-3.0-or-later"
 description = "Fast photo culling and RAW editing for Linux and Windows"
-repository = "https://github.com/yuvalkolodkingal/stillscraft"
+repository = "https://github.com/yuvalkolodkingal/Stillscraft"
 authors = ["Yuval Kolodkin-Gal"]
+
+[package.metadata.deb]
+section = "graphics"
+depends = "$auto, libxkbcommon0, libxkbcommon-x11-0, libgl1, libegl1"
+assets = [
+    ["target/release/stillscraft", "usr/bin/", "755"],
+    ["assets/stillscraft.desktop", "usr/share/applications/", "644"],
+    ["assets/stillscraft.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["README.md", "usr/share/doc/stillscraft/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/stillscraft", dest = "/usr/bin/stillscraft", mode = "755" },
+    { source = "assets/stillscraft.desktop", dest = "/usr/share/applications/stillscraft.desktop", mode = "644" },
+    { source = "assets/stillscraft.png", dest = "/usr/share/icons/hicolor/256x256/apps/stillscraft.png", mode = "644" },
+    { source = "README.md", dest = "/usr/share/doc/stillscraft/README.md", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+libxkbcommon = "*"
+libxkbcommon-x11 = "*"
+libglvnd-glx = "*"
+libglvnd-egl = "*"
 
 [dependencies]
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }

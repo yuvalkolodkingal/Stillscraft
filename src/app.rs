@@ -213,6 +213,11 @@ impl StillscraftApp {
             let p = PathBuf::from(a);
             if p.is_dir() {
                 folders.push(p);
+            } else if p.is_file()
+                && let Some(parent) = p.parent()
+            {
+                // "Open with Stillscraft" on a photo opens its folder
+                folders.push(parent.to_path_buf());
             }
         }
         for f in folders {

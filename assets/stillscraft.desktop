@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Stillscraft
+GenericName=Photo culling and editing
+Comment=Cull and edit RAW, HEIF and JPEG photos
+Exec=stillscraft %F
+Icon=stillscraft
+Terminal=false
+Categories=Graphics;Photography;RasterGraphics;
+MimeType=image/jpeg;image/png;image/tiff;image/webp;image/heif;image/heic;image/avif;image/x-canon-cr3;image/x-canon-cr2;image/x-nikon-nef;image/x-sony-arw;image/x-adobe-dng;image/x-fuji-raf;inode/directory;
+Keywords=photo;raw;cull;lightroom;editor;

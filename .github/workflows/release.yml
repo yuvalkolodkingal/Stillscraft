@@ -22,15 +22,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Linux libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxkbcommon-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
       - run: cargo build --release --locked
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: tar -czf ${{ matrix.archive }} -C target/release stillscraft -C ../.. README.md LICENSE
+      - name: Install packagers
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb,cargo-generate-rpm
+      - name: Build .deb and .rpm
+        if: runner.os == 'Linux'
+        run: |
+          cargo deb --no-build
+          cargo generate-rpm
+          cp target/debian/*.deb target/generate-rpm/*.rpm .
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -Path target/release/stillscraft.exe, README.md, LICENSE -DestinationPath ${{ matrix.archive }}
       - uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.archive }}
+          name: Stillscraft ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            ${{ matrix.archive }}
+            *.deb
+            *.rpm
