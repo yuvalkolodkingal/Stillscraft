@@ -17,6 +17,7 @@ mod meta;
 mod ml;
 mod people;
 mod pipeline;
+mod process;
 mod sidecar;
 mod view;
 mod xmp;

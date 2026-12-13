@@ -20,6 +20,13 @@ impl StillscraftApp {
             if ui.button("➕ Add folders").on_hover_text("Ctrl+O. Folders are scanned with all subfolders").clicked() {
                 self.pick_folders();
             }
+            if ui
+                .button("⚙ Process folder…")
+                .on_hover_text("One pass: auto cull, categorize, auto edit every photo, sort into date folders")
+                .clicked()
+            {
+                self.process.open = true;
+            }
             if ui.button("⟳").on_hover_text("Rescan folders for new photos").clicked() {
                 for f in self.lib.folders.clone() {
                     self.scan(f);
@@ -177,6 +184,7 @@ impl StillscraftApp {
             self.order_dirty = true;
         }
         ui.separator();
+        self.keyword_filter_ui(ui);
         ui.label(RichText::new("BUCKETS").small().strong());
         let before_b = self.filter.bucket;
         ui.horizontal_wrapped(|ui| {
@@ -223,6 +231,15 @@ impl StillscraftApp {
         ui.label(RichText::new("Ctrl+Z undoes a cull.").weak().small());
         ui.separator();
         self.ai_panel(ui);
+        ui.separator();
+        let mut xmp = crate::library::WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed);
+        if ui
+            .checkbox(&mut xmp, "Write XMP for Lightroom")
+            .on_hover_text("Ratings, rejects, labels and keywords also go into .xmp files next to RAW photos, which Lightroom, Capture One, darktable and Bridge read")
+            .changed()
+        {
+            crate::library::WRITE_XMP.store(xmp, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     pub(super) fn info_panel(&mut self, ui: &mut Ui) {
@@ -294,6 +311,8 @@ impl StillscraftApp {
                 }
             });
         }
+        ui.separator();
+        self.keywords_ui(ui);
         if let Some((i, n)) = self.lib.burst_of(e.id) {
             ui.label(format!("Burst: frame {i} of {n}"));
         }
@@ -400,6 +419,13 @@ impl StillscraftApp {
             }
             Flag::None => {}
         }
+        if self.spray.is_some() {
+            self.spray_cell(ui, id, rect);
+            if is_cursor && self.scroll_to_cursor {
+                self.scroll_to_cursor = false;
+            }
+            return;
+        }
         let resp = resp.on_hover_text(&e.name);
         if resp.double_clicked() {
             self.set_cursor(id, false);
@@ -433,6 +459,7 @@ impl StillscraftApp {
             });
             return;
         }
+        self.spray_toolbar(ui);
         let size = self.thumb_size;
         let cell = size + 8.0;
         let cols = ((ui.available_width() / cell).floor() as usize).max(1);
@@ -469,6 +496,7 @@ impl StillscraftApp {
         });
         ui.ctx().memory_mut(|m| m.data.insert_temp(egui::Id::unique("grid_off"), out.state.clamped_offset().y));
         self.scroll_to_cursor = false;
+        self.finish_spray(ui);
     }
 
     pub(super) fn filmstrip(&mut self, ui: &mut Ui) {

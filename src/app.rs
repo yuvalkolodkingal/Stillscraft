@@ -19,6 +19,7 @@ use crate::view::{Zoom, paint_image};
 
 mod ai;
 mod panels;
+mod process_ui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -38,6 +39,8 @@ struct Persist {
     auto_advance: bool,
     thumb_size: f32,
     export: Option<ExportPersist>,
+    #[serde(default)]
+    no_xmp: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -114,6 +117,11 @@ pub struct StillscraftApp {
     /// photos whose thumbnails show a person's face in the People list
     people_covers: HashSet<usize>,
     renaming: Option<(usize, String)>,
+    spray: Option<process_ui::Spray>,
+    spray_pending: BTreeSet<usize>,
+    spray_keyword: String,
+    keyword_input: String,
+    process: process_ui::ProcessUi,
 }
 
 struct CullUi {
@@ -219,7 +227,13 @@ impl StillscraftApp {
             cull: CullUi { selectivity: 0.5, use_target: false, target: 50 },
             people_covers: HashSet::new(),
             renaming: None,
+            spray: None,
+            spray_pending: BTreeSet::new(),
+            spray_keyword: String::new(),
+            keyword_input: String::new(),
+            process: process_ui::ProcessUi::default(),
         };
+        crate::library::WRITE_XMP.store(!persist.no_xmp, std::sync::atomic::Ordering::Relaxed);
         app.lib.style = crate::cull::Style::load();
         app.lib.people_db = crate::people::PeopleDb::load();
         // folders from the last session, plus any given on the command line
@@ -472,7 +486,7 @@ impl StillscraftApp {
         if let Some(changes) = from.pop() {
             let current: Vec<Change> = changes
                 .iter()
-                .filter_map(|c| self.lib.get(c.id).map(|e| Change { id: e.id, rating: e.rating, flag: e.flag, flag_source: e.flag_source.clone(), label: e.label }))
+                .filter_map(|c| self.lib.snapshot(c.id))
                 .collect();
             to.push(current);
             let errs = self.lib.restore(&changes);
@@ -654,8 +668,15 @@ impl StillscraftApp {
                 Key::E | Key::Enter => self.set_view(View::Loupe),
                 Key::N | Key::C if !m.command => self.set_view(View::Survey),
                 Key::D if !m.command => self.set_view(View::Develop),
+                Key::B if !m.command && self.view == View::Grid => {
+                    self.spray = if self.spray.is_some() { None } else { Some(process_ui::Spray::Pick) };
+                    self.spray_pending.clear();
+                }
                 Key::Escape => {
-                    if self.export.open {
+                    if self.spray.is_some() {
+                        self.spray = None;
+                        self.spray_pending.clear();
+                    } else if self.export.open {
                         self.export.open = false;
                     } else if self.view != View::Grid {
                         self.set_view(View::Grid)
@@ -779,6 +800,7 @@ impl eframe::App for StillscraftApp {
                 template: s.template.clone(),
                 metadata: s.metadata,
             }),
+            no_xmp: !crate::library::WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed),
         };
         eframe::set_value(storage, eframe::APP_KEY, &p);
     }
@@ -787,13 +809,16 @@ impl eframe::App for StillscraftApp {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.poll_ai();
+        self.poll_process();
         self.keys(&ctx);
         self.handle_drops(&ctx);
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
         if self.view != View::Develop {
-            egui::Panel::left("library").resizable(true).default_size(230.0).show(ui, |ui| self.library_panel(ui));
+            egui::Panel::left("library").resizable(true).default_size(240.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.library_panel(ui));
+            });
         }
         if self.view == View::Loupe || self.view == View::Survey || self.view == View::Develop {
             egui::Panel::bottom("filmstrip").exact_size(96.0).show(ui, |ui| self.filmstrip(ui));
@@ -814,6 +839,7 @@ impl eframe::App for StillscraftApp {
         self.export_window(&ctx);
         self.help_window(&ctx);
         self.ai_settings_window(&ctx);
+        self.process_window(&ctx);
         self.prefetch();
         if let Some((t, at)) = &self.toast {
             if at.elapsed() < Duration::from_millis(1600) {
@@ -830,7 +856,7 @@ impl eframe::App for StillscraftApp {
                 self.toast = None;
             }
         }
-        if self.scanning > 0 || self.pool.pending_count() > 0 || self.ai.running {
+        if self.scanning > 0 || self.pool.pending_count() > 0 || self.ai.running || self.process.run.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

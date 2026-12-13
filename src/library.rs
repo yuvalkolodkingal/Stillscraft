@@ -239,11 +239,13 @@ pub struct Filter {
     pub bucket: Bucket,
     /// only photos with this person (by name when named, so merged people match too)
     pub person: Option<(usize, Option<String>)>,
+    /// only photos with this keyword or category
+    pub keyword: Option<String>,
 }
 
 impl Default for Filter {
     fn default() -> Self {
-        Filter { flag: FlagFilter::All, min_rating: 0, label: None, folder: None, text: String::new(), edited_only: false, bucket: Bucket::All, person: None }
+        Filter { flag: FlagFilter::All, min_rating: 0, label: None, folder: None, text: String::new(), edited_only: false, bucket: Bucket::All, person: None, keyword: None }
     }
 }
 
@@ -274,6 +276,7 @@ impl Filter {
             && self.folder.as_ref().is_none_or(|f| e.primary.starts_with(f))
             && (!self.edited_only || e.edited)
             && self.bucket.matches(e)
+            && self.keyword.as_ref().is_none_or(|k| e.keywords.iter().any(|x| x.eq_ignore_ascii_case(k)))
             && (self.text.is_empty() || {
                 let t = self.text.to_lowercase();
                 e.name.to_lowercase().contains(&t) || e.keywords.iter().any(|k| k.to_lowercase().contains(&t))
@@ -289,6 +292,7 @@ pub struct Change {
     pub flag: Flag,
     pub flag_source: Option<String>,
     pub label: Label,
+    pub keywords: Vec<String>,
 }
 
 #[derive(Default)]
@@ -405,9 +409,9 @@ impl Library {
         Some((members.iter().position(|&i| i == id)? + 1, members.len()))
     }
 
-    fn snapshot(&self, id: usize) -> Option<Change> {
+    pub fn snapshot(&self, id: usize) -> Option<Change> {
         let e = self.get(id)?;
-        Some(Change { id, rating: e.rating, flag: e.flag, flag_source: e.flag_source.clone(), label: e.label })
+        Some(Change { id, rating: e.rating, flag: e.flag, flag_source: e.flag_source.clone(), label: e.label, keywords: e.keywords.clone() })
     }
 
     /// Change rating, flag and/or label of photos and write their sidecars. Returns the undo record.
@@ -442,6 +446,47 @@ impl Library {
         (undo, errors)
     }
 
+    /// Add and/or remove a keyword on photos (written to sidecars and XMP). Returns the undo record.
+    pub fn edit_keywords(&mut self, ids: &[usize], add: Option<&str>, remove: Option<&str>) -> (Vec<Change>, Vec<String>) {
+        let mut undo = Vec::new();
+        let mut errors = Vec::new();
+        for &id in ids {
+            let Some(before) = self.snapshot(id) else { continue };
+            let Some(e) = self.get_mut(id) else { continue };
+            let old = e.keywords.clone();
+            if let Some(k) = remove {
+                e.keywords.retain(|x| !x.eq_ignore_ascii_case(k));
+            }
+            if let Some(k) = add.map(str::trim).filter(|k| !k.is_empty())
+                && !e.keywords.iter().any(|x| x.eq_ignore_ascii_case(k))
+            {
+                e.keywords.push(k.to_string());
+            }
+            if e.keywords == old {
+                continue;
+            }
+            let e = e.clone();
+            if let Err(err) = write_state(&e) {
+                errors.push(format!("{}: {err}", e.name));
+            }
+            undo.push(before);
+        }
+        (undo, errors)
+    }
+
+    /// Every keyword in the library with its photo count, most used first.
+    pub fn all_keywords(&self) -> Vec<(String, usize)> {
+        let mut m: std::collections::BTreeMap<String, usize> = Default::default();
+        for e in &self.entries {
+            for k in &e.keywords {
+                *m.entry(k.clone()).or_default() += 1;
+            }
+        }
+        let mut v: Vec<_> = m.into_iter().collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    }
+
     pub fn restore(&mut self, changes: &[Change]) -> Vec<String> {
         let mut errors = Vec::new();
         for c in changes {
@@ -450,6 +495,7 @@ impl Library {
                 e.flag = c.flag;
                 e.flag_source = c.flag_source.clone();
                 e.label = c.label;
+                e.keywords = c.keywords.clone();
                 let e = e.clone();
                 if let Err(err) = write_state(&e) {
                     errors.push(format!("{}: {err}", e.name));
