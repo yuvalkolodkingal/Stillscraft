@@ -1,5 +1,6 @@
 //! AI cull: ask a vision model you have an API key for (Google Gemini, or any OpenAI-compatible
-//! service: OpenAI, OpenRouter, a local Ollama or LM Studio) to judge photos.
+//! service: OpenAI, OpenRouter, a local Ollama or LM Studio) to judge photos, or TypeSafe's Jev
+//! decision model, which answers fixed questions (verdict, quality, best frame) with probabilities.
 //!
 //! Each burst is sent together so the model picks the best frame instead of scoring frames in
 //! isolation. Images are downscaled (1024 px by default) before upload. Verdicts are stored in the
@@ -22,6 +23,8 @@ use serde_json::{Value, json};
 pub enum Provider {
     Gemini,
     OpenAi,
+    /// TypeSafe Jev (System 1 decision model).
+    Jev,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -36,11 +39,25 @@ pub struct AiSettings {
     /// OpenAI-compatible endpoint, e.g. https://api.openai.com/v1, https://openrouter.ai/api/v1,
     /// http://localhost:11434/v1 (Ollama).
     pub openai_base: String,
+    #[serde(default)]
+    pub jev_key: String,
+    #[serde(default = "default_jev_model")]
+    pub jev_model: String,
+    #[serde(default = "default_jev_base")]
+    pub jev_base: String,
     /// What you care about, added to the instructions ("I like moody, dark landscapes").
     #[serde(default)]
     pub taste: String,
     pub image_edge: u32,
     pub parallel: usize,
+}
+
+fn default_jev_model() -> String {
+    "jev-latest".into()
+}
+
+fn default_jev_base() -> String {
+    "https://api.typesafe.ai/v1".into()
 }
 
 impl Default for AiSettings {
@@ -52,6 +69,9 @@ impl Default for AiSettings {
             gemini_model: "gemini-2.5-flash".into(),
             openai_model: "gpt-4.1-mini".into(),
             openai_base: "https://api.openai.com/v1".into(),
+            jev_key: String::new(),
+            jev_model: default_jev_model(),
+            jev_base: default_jev_base(),
             taste: String::new(),
             image_edge: 1024,
             parallel: 3,
@@ -76,6 +96,11 @@ impl AiSettings {
         {
             s.openai_key = k;
         }
+        if s.jev_key.is_empty()
+            && let Ok(k) = std::env::var("JEV_API_KEY").or_else(|_| std::env::var("TYPESAFE_API_KEY"))
+        {
+            s.jev_key = k;
+        }
         s
     }
 
@@ -97,6 +122,7 @@ impl AiSettings {
         match self.provider {
             Provider::Gemini => &self.gemini_key,
             Provider::OpenAi => &self.openai_key,
+            Provider::Jev => &self.jev_key,
         }
     }
 
@@ -104,6 +130,7 @@ impl AiSettings {
         match self.provider {
             Provider::Gemini => &self.gemini_model,
             Provider::OpenAi => &self.openai_model,
+            Provider::Jev => &self.jev_model,
         }
     }
 
@@ -186,7 +213,7 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value) -> anyhow::Result<V
     let status = resp.status();
     let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
     if !status.is_success() {
-        let msg = v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_string).unwrap_or_else(|| v.to_string());
+        let msg = error_text(&v);
         anyhow::bail!("HTTP {status}: {msg}");
     }
     Ok(v)
@@ -201,10 +228,22 @@ fn get(url: &str, headers: &[(&str, String)]) -> anyhow::Result<Value> {
     let status = resp.status();
     let v: Value = resp.body_mut().read_json().unwrap_or(Value::Null);
     if !status.is_success() {
-        let msg = v.pointer("/error/message").and_then(|m| m.as_str()).map(str::to_string).unwrap_or_else(|| v.to_string());
+        let msg = error_text(&v);
         anyhow::bail!("HTTP {status}: {msg}");
     }
     Ok(v)
+}
+
+fn error_text(v: &Value) -> String {
+    if let Some(m) = v.pointer("/error/message").and_then(|m| m.as_str()) {
+        return m.to_string();
+    }
+    match v.get("detail") {
+        Some(Value::String(d)) => d.clone(),
+        Some(Value::Array(a)) => a.iter().filter_map(|e| e["msg"].as_str()).collect::<Vec<_>>().join("; "),
+        Some(d) => d.to_string(),
+        None => v.to_string(),
+    }
 }
 
 const GEMINI: &str = "https://generativelanguage.googleapis.com/v1beta";
@@ -228,6 +267,20 @@ pub fn list_models(s: &AiSettings) -> anyhow::Result<Vec<String>> {
             let base = s.openai_base.trim_end_matches('/');
             let v = get(&format!("{base}/models"), &[("Authorization", format!("Bearer {}", s.openai_key))])?;
             let mut out: Vec<String> = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
+            out.sort();
+            Ok(out)
+        }
+        Provider::Jev => {
+            let base = s.jev_base.trim_end_matches('/');
+            let v = get(&format!("{base}/models"), &[("Authorization", format!("Bearer {}", s.jev_key.trim()))])?;
+            // accept {"data": [{"id"}]}, {"models": [...]} or a bare list
+            let list = v.get("data").or_else(|| v.get("models")).unwrap_or(&v);
+            let mut out: Vec<String> = list
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|m| m.as_str().or_else(|| m["id"].as_str()).or_else(|| m["name"].as_str()).map(str::to_string))
+                .collect();
             out.sort();
             Ok(out)
         }
@@ -269,6 +322,9 @@ pub fn parse_verdicts(v: &Value, n: usize, model: &str) -> Vec<Option<Verdict>> 
 
 /// Judge one group of photos (a burst, or a single photo) in one request.
 pub fn judge(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Verdict>>> {
+    if s.provider == Provider::Jev {
+        return judge_jev(s, images);
+    }
     let b64 = base64::engine::general_purpose::STANDARD;
     let text = prompt(images.len(), &s.taste);
     let answer = match s.provider {
@@ -309,9 +365,138 @@ pub fn judge(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Ve
             let v = post(&format!("{base}/chat/completions"), &headers, &body)?;
             v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(str::to_string).ok_or_else(|| anyhow::anyhow!("empty answer"))?
         }
+        Provider::Jev => unreachable!(),
     };
     let v = extract_json(&answer)?;
     Ok(parse_verdicts(&v, images.len(), s.model()))
+}
+
+// ---------------------------------------------------------------- Jev (TypeSafe decision model)
+
+/// Quality levels for Jev's score question, worst to best; the expected level maps to 0..100.
+const JEV_LEVELS: [&str; 5] = [
+    "Unusable: badly out of focus, heavy motion blur, or exposure ruined",
+    "Weak: technical flaws or no clear subject",
+    "Acceptable: fine but unremarkable",
+    "Good: sharp, well exposed, pleasing composition",
+    "Excellent: a portfolio shot with strong light, moment or emotion",
+];
+
+fn jev_post(s: &AiSettings, body: &Value) -> anyhow::Result<Value> {
+    let base = s.jev_base.trim_end_matches('/');
+    post(
+        &format!("{base}/systemone"),
+        &[("Authorization", format!("Bearer {}", s.jev_key.trim())), ("TypeSafe-Danger-Zone-Images", "true".into())],
+        body,
+    )
+}
+
+fn jev_asset(img: &[u8]) -> Value {
+    json!({"type": "image", "format": "jpeg", "data_base64": base64::engine::general_purpose::STANDARD.encode(img)})
+}
+
+/// Placeholder for photo `i`; unlikely to occur in any text, as the API substitutes it everywhere.
+fn jev_key(i: usize) -> String {
+    format!("stillscraft-photo-{}-{:08x}", i + 1, 0x5f3759dfu32.wrapping_mul(i as u32 + 1))
+}
+
+fn jev_taste(taste: &str) -> String {
+    if taste.trim().is_empty() { String::new() } else { format!(" The photographer's preferences: {}", taste.trim()) }
+}
+
+/// Turn a Jev answer for one photo into a verdict.
+pub fn jev_verdict(answers: &Value, model: &str) -> Option<Verdict> {
+    let choice = answers.pointer("/verdict/choice").and_then(|c| c.as_str())?.to_lowercase();
+    let conf = answers.pointer("/verdict/confidence").and_then(|c| c.as_f64());
+    let level = answers.pointer("/quality/score").and_then(|c| c.as_f64());
+    let score = match level {
+        Some(l) => (l / (JEV_LEVELS.len() - 1) as f64 * 100.0).round().clamp(0.0, 100.0) as u8,
+        None => match choice.as_str() {
+            "pick" => 80,
+            "reject" => 20,
+            _ => 50,
+        },
+    };
+    let verdict = if ["pick", "maybe", "reject"].contains(&choice.as_str()) { choice } else { "maybe".into() };
+    let mut reason = String::new();
+    if let Some(l) = level {
+        reason.push_str(JEV_LEVELS[(l.round() as usize).min(JEV_LEVELS.len() - 1)].split(':').next().unwrap_or(""));
+    }
+    if let Some(c) = conf {
+        if !reason.is_empty() {
+            reason.push_str(", ");
+        }
+        reason.push_str(&format!("{:.0}% sure", c * 100.0));
+    }
+    Some(Verdict { score, verdict, reason, model: model.to_string() })
+}
+
+/// Jev takes fixed questions instead of a prompt: each photo gets a verdict (choice) and a quality
+/// level (score). For a burst, one more request asks which frame is best; only that one stays a pick.
+fn judge_jev(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Verdict>>> {
+    let taste = jev_taste(&s.taste);
+    let model = s.jev_model.trim();
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
+        let k = jev_key(0);
+        let body = json!({
+            "model": model,
+            "state": k,
+            "questions": {
+                "verdict": {
+                    "type": "choice",
+                    "instructions": format!("You are culling a photo shoot. Should this photo be kept?{taste}"),
+                    "criteria": {
+                        "pick": "Keep: in focus, well exposed and worth showing",
+                        "maybe": "Usable but not special",
+                        "reject": "Discard: blurry, missed focus, badly exposed, eyes closed or a failed shot"
+                    }
+                },
+                "quality": {
+                    "type": "score",
+                    "instructions": format!("Rate the overall technical and artistic quality of this photo.{taste}"),
+                    "criteria": JEV_LEVELS
+                }
+            },
+            "assets": {k: jev_asset(img)}
+        });
+        let v = jev_post(s, &body)?;
+        let used = v["model"].as_str().unwrap_or(model).to_string();
+        out.push(jev_verdict(&v["answers"], &used));
+    }
+    if images.len() > 1 {
+        let keys: Vec<String> = (0..images.len()).map(jev_key).collect();
+        let criteria: serde_json::Map<String, Value> = keys.iter().enumerate().map(|(i, k)| (format!("photo_{}", i + 1), Value::String(k.clone()))).collect();
+        let assets: serde_json::Map<String, Value> = keys.iter().zip(images).map(|(k, img)| (k.clone(), jev_asset(img))).collect();
+        let body = json!({
+            "model": model,
+            "state": keys,
+            "questions": {
+                "best": {
+                    "type": "choice",
+                    "instructions": format!("These photos are a burst of the same scene. Which one is the best frame (sharpest subject, best moment and expression)?{taste}"),
+                    "criteria": criteria
+                }
+            },
+            "assets": assets
+        });
+        let v = jev_post(s, &body)?;
+        if let Some(best) = v.pointer("/answers/best/choice").and_then(|c| c.as_str()).and_then(|c| c.strip_prefix("photo_")).and_then(|n| n.parse::<usize>().ok()) {
+            for (i, o) in out.iter_mut().enumerate() {
+                let Some(o) = o else { continue };
+                if i + 1 == best {
+                    if o.verdict != "reject" {
+                        o.verdict = "pick".into();
+                    }
+                    o.reason = format!("Best frame of the burst. {}", o.reason);
+                } else if o.verdict == "pick" {
+                    o.verdict = "maybe".into();
+                    o.reason = format!("Not the best frame of the burst. {}", o.reason);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn store(primary: &Path, v: &Verdict) -> anyhow::Result<()> {
@@ -400,6 +585,18 @@ mod tests {
         assert_eq!((p.score, p.verdict.as_str(), p.stars()), (91, "pick", 5));
         let v2 = extract_json("Sure! {\"photos\": [{\"score\": 20, \"verdict\": \"reject\", \"reason\": \"blurry\"}]} hope this helps").unwrap();
         assert_eq!(parse_verdicts(&v2, 1, "m")[0].as_ref().unwrap().flag(), Some(crate::sidecar::Flag::Reject));
+    }
+
+    #[test]
+    fn jev_answers_become_verdicts() {
+        let a = json!({
+            "verdict": {"type": "choice", "choice": "reject", "confidence": 0.91, "probabilities": {}},
+            "quality": {"type": "score", "score": 0.6, "confidence": 0.8, "legend": [], "probabilities": []}
+        });
+        let v = jev_verdict(&a, "jev-1.14").unwrap();
+        assert_eq!((v.verdict.as_str(), v.score), ("reject", 15));
+        assert!(v.reason.contains("91% sure") && v.reason.starts_with("Weak"));
+        assert!(jev_verdict(&json!({}), "m").is_none());
     }
 
     #[test]

@@ -189,13 +189,13 @@ impl StillscraftApp {
         });
         let s = &self.ai.settings;
         if !s.ready() {
-            ui.label(RichText::new("Add a Gemini or OpenAI-compatible API key to let a vision model pick your best shots.").weak());
+            ui.label(RichText::new("Add a Gemini, Jev or OpenAI-compatible API key to let a vision model pick your best shots.").weak());
             if ui.button("Add API key…").clicked() {
                 self.ai.settings_open = true;
             }
             return;
         }
-        ui.label(RichText::new(format!("{} · {}", if s.provider == Provider::Gemini { "Gemini" } else { "OpenAI-compatible" }, s.model())).weak().small());
+        ui.label(RichText::new(format!("{} · {}", match s.provider { Provider::Gemini => "Gemini", Provider::OpenAi => "OpenAI-compatible", Provider::Jev => "Jev" }, s.model())).weak().small());
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.ai.scope, AiScope::Unflagged, "Unflagged");
             ui.selectable_value(&mut self.ai.scope, AiScope::Selected, "Selected");
@@ -244,6 +244,7 @@ impl StillscraftApp {
                 ui.label("Provider:");
                 ui.selectable_value(&mut s.provider, Provider::Gemini, "Google Gemini");
                 ui.selectable_value(&mut s.provider, Provider::OpenAi, "OpenAI-compatible");
+                ui.selectable_value(&mut s.provider, Provider::Jev, "Jev (TypeSafe)");
             });
             ui.separator();
             egui::Grid::new("ai_settings").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -254,6 +255,20 @@ impl StillscraftApp {
                         ui.end_row();
                         ui.label("Model");
                         ui.add(egui::TextEdit::singleline(&mut s.gemini_model).desired_width(300.0));
+                        ui.end_row();
+                    }
+                    Provider::Jev => {
+                        ui.label("API key");
+                        ui.add(egui::TextEdit::singleline(&mut s.jev_key).password(true).desired_width(300.0).hint_text("TypeSafe or Eden AI key"));
+                        ui.end_row();
+                        ui.label("Model");
+                        ui.add(egui::TextEdit::singleline(&mut s.jev_model).desired_width(300.0));
+                        ui.end_row();
+                        ui.label("Base URL");
+                        ui.add(egui::TextEdit::singleline(&mut s.jev_base).desired_width(300.0));
+                        ui.end_row();
+                        ui.label("");
+                        ui.label(RichText::new("Jev answers fixed questions (keep or reject, quality level, best frame of a burst) with confidence, instead of writing a reason.").weak().small());
                         ui.end_row();
                     }
                     Provider::OpenAi => {
@@ -315,6 +330,7 @@ impl StillscraftApp {
                                         match s.provider {
                                             Provider::Gemini => s.gemini_model = m.clone(),
                                             Provider::OpenAi => s.openai_model = m.clone(),
+                                            Provider::Jev => s.jev_model = m.clone(),
                                         }
                                     }
                                 }
