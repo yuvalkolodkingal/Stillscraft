@@ -1,0 +1,370 @@
+//! AI cull: settings window, running it on photos, and turning verdicts into flags.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use egui::{Color32, RichText};
+
+use super::*;
+use crate::ai_cull::{self, AiSettings, Progress, Provider};
+
+/// Largest number of photos sent in one request (a long burst is split).
+const MAX_GROUP: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AiScope {
+    Selected,
+    Unflagged,
+    Shown,
+}
+
+type ModelList = Arc<Mutex<Option<Result<Vec<String>, String>>>>;
+
+pub struct AiUi {
+    pub settings: AiSettings,
+    pub settings_open: bool,
+    pub scope: AiScope,
+    pub skip_done: bool,
+    pub set_stars: bool,
+    pub progress: Arc<Mutex<Progress>>,
+    pub cancel: Arc<AtomicBool>,
+    pub running: bool,
+    /// How many results of the current run have been stored already.
+    pub stored: usize,
+    pub models: ModelList,
+    pub listing: bool,
+    pub saved_note: Option<String>,
+}
+
+impl Default for AiUi {
+    fn default() -> Self {
+        AiUi {
+            settings: AiSettings::load(),
+            settings_open: false,
+            scope: AiScope::Unflagged,
+            skip_done: true,
+            set_stars: false,
+            progress: Arc::new(Mutex::new(Progress::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            running: false,
+            stored: 0,
+            models: Arc::new(Mutex::new(None)),
+            listing: false,
+            saved_note: None,
+        }
+    }
+}
+
+fn red() -> Color32 {
+    Color32::from_rgb(230, 90, 90)
+}
+
+pub fn verdict_color(v: &str) -> Color32 {
+    match v {
+        "pick" => Color32::from_rgb(120, 220, 120),
+        "reject" => Color32::from_rgb(230, 100, 100),
+        _ => Color32::from_rgb(200, 200, 140),
+    }
+}
+
+impl StillscraftApp {
+    fn ai_ids(&self) -> Vec<usize> {
+        let skip = self.ai.skip_done;
+        let keep = |id: &&usize| self.lib.get(**id).is_some_and(|e| !(skip && e.ai.is_some()));
+        match self.ai.scope {
+            AiScope::Selected => {
+                if self.selection.is_empty() {
+                    self.cursor.into_iter().filter(|id| keep(&id)).collect()
+                } else {
+                    self.order.iter().filter(|id| self.selection.contains(id)).filter(keep).copied().collect()
+                }
+            }
+            AiScope::Unflagged => self.order.iter().filter(|id| self.lib.get(**id).is_some_and(|e| e.flag == Flag::None)).filter(keep).copied().collect(),
+            AiScope::Shown => self.order.iter().filter(keep).copied().collect(),
+        }
+    }
+
+    pub(super) fn start_ai_cull(&mut self, ctx: &egui::Context) {
+        if !self.ai.settings.ready() {
+            self.ai.settings_open = true;
+            self.toast("Add an API key first");
+            return;
+        }
+        let ids = self.ai_ids();
+        if ids.is_empty() {
+            self.toast("No photos to send (try another scope, or untick “skip judged”)");
+            return;
+        }
+        // keep bursts together so the model compares frames, in display order
+        let mut groups: Vec<Vec<ai_cull::Item>> = Vec::new();
+        let mut last_burst = None;
+        for id in ids {
+            let Some(e) = self.lib.get(id) else { continue };
+            let item = ai_cull::Item { id, primary: e.primary.clone(), preview_src: e.preview_source().to_path_buf() };
+            match groups.last_mut() {
+                Some(g) if last_burst == Some(e.burst) && g.len() < MAX_GROUP => g.push(item),
+                _ => groups.push(vec![item]),
+            }
+            last_burst = Some(e.burst);
+        }
+        self.ai.cancel.store(false, Ordering::Relaxed);
+        self.ai.running = true;
+        self.ai.stored = 0;
+        let ctx = ctx.clone();
+        ai_cull::spawn(groups, self.ai.settings.clone(), self.ai.progress.clone(), self.ai.cancel.clone(), move || ctx.request_repaint());
+    }
+
+    /// Store new verdicts (on the UI thread, so sidecar writes never race).
+    pub(super) fn poll_ai(&mut self) {
+        if !self.ai.running {
+            return;
+        }
+        let (new, finished, errors) = {
+            let p = self.ai.progress.lock().unwrap();
+            (p.results[self.ai.stored.min(p.results.len())..].to_vec(), p.finished, p.errors.len())
+        };
+        self.ai.stored += new.len();
+        for (id, v) in new {
+            if let Some(e) = self.lib.get_mut(id) {
+                if let Err(err) = ai_cull::store(&e.primary, &v) {
+                    log::warn!("could not store AI verdict: {err:#}");
+                }
+                e.ai = Some(v);
+            }
+        }
+        if finished {
+            self.ai.running = false;
+            let n = self.ai.stored;
+            self.toast(if errors > 0 { format!("AI cull judged {n} photos, {errors} failed") } else { format!("AI cull judged {n} photos") });
+        }
+    }
+
+    /// Turn AI verdicts into flags (and optionally stars) on photos you have not flagged yourself.
+    pub(super) fn apply_ai(&mut self) {
+        let mine = |e: &Entry| e.flag != Flag::None && !matches!(e.flag_source.as_deref(), Some("ai") | Some("cull"));
+        let mut picks = Vec::new();
+        let mut rejects = Vec::new();
+        let mut stars: [Vec<usize>; 6] = Default::default();
+        for id in &self.order {
+            let Some(e) = self.lib.get(*id) else { continue };
+            let Some(v) = &e.ai else { continue };
+            if !mine(e) {
+                match v.flag() {
+                    Some(Flag::Pick) => picks.push(*id),
+                    Some(Flag::Reject) => rejects.push(*id),
+                    _ => {}
+                }
+            }
+            if self.ai.set_stars && e.rating == 0 {
+                stars[v.stars() as usize].push(*id);
+            }
+        }
+        let mut undo = Vec::new();
+        undo.extend(self.lib.apply(&picks, None, Some((Flag::Pick, "ai")), None).0);
+        undo.extend(self.lib.apply(&rejects, None, Some((Flag::Reject, "ai")), None).0);
+        let mut rated = 0;
+        for (r, ids) in stars.iter().enumerate() {
+            if r > 0 && !ids.is_empty() {
+                rated += ids.len();
+                undo.extend(self.lib.apply(ids, Some(r as u8), None, None).0);
+            }
+        }
+        if undo.is_empty() {
+            self.toast("Nothing to apply: no AI verdicts on photos you haven't flagged");
+            return;
+        }
+        self.undo.push(undo);
+        self.redo.clear();
+        self.order_dirty = true;
+        let stars_note = if rated > 0 { format!(", rated {rated}") } else { String::new() };
+        self.toast(format!("AI: {} picks, {} rejects{stars_note} (Ctrl+Z to undo)", picks.len(), rejects.len()));
+    }
+
+    pub(super) fn ai_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("AI CULL").small().strong());
+            if ui.small_button("Settings").clicked() {
+                self.ai.settings_open = true;
+            }
+        });
+        let s = &self.ai.settings;
+        if !s.ready() {
+            ui.label(RichText::new("Add a Gemini or OpenAI-compatible API key to let a vision model pick your best shots.").weak());
+            if ui.button("Add API key…").clicked() {
+                self.ai.settings_open = true;
+            }
+            return;
+        }
+        ui.label(RichText::new(format!("{} · {}", if s.provider == Provider::Gemini { "Gemini" } else { "OpenAI-compatible" }, s.model())).weak().small());
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.ai.scope, AiScope::Unflagged, "Unflagged");
+            ui.selectable_value(&mut self.ai.scope, AiScope::Selected, "Selected");
+            ui.selectable_value(&mut self.ai.scope, AiScope::Shown, "All shown");
+        });
+        ui.checkbox(&mut self.ai.skip_done, "Skip photos already judged");
+        if self.ai.running {
+            let (done, total) = {
+                let p = self.ai.progress.lock().unwrap();
+                (p.done, p.total)
+            };
+            ui.add(egui::ProgressBar::new(if total > 0 { done as f32 / total as f32 } else { 0.0 }).text(format!("{done} / {total}")));
+            if ui.button("Stop").clicked() {
+                self.ai.cancel.store(true, Ordering::Relaxed);
+            }
+        } else {
+            let n = self.ai_ids().len();
+            if ui.add_enabled(n > 0, egui::Button::new(format!("Judge {n} photos"))).on_hover_text("Bursts are sent together so the model picks the best frame").clicked() {
+                let ctx = ui.ctx().clone();
+                self.start_ai_cull(&ctx);
+            }
+        }
+        let judged = self.order.iter().filter(|id| self.lib.get(**id).is_some_and(|e| e.ai.is_some())).count();
+        if judged > 0 {
+            ui.checkbox(&mut self.ai.set_stars, "Also rate unrated photos from the score");
+            if ui.button(format!("Apply AI verdicts ({judged} judged)")).clicked() {
+                self.apply_ai();
+            }
+        }
+        let errs = self.ai.progress.lock().unwrap().errors.clone();
+        if let Some(e) = errs.last() {
+            ui.label(RichText::new(format!("{} failed. Last error: {e}", errs.len())).color(red()).small());
+        }
+    }
+
+    pub(super) fn ai_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.ai.settings_open {
+            return;
+        }
+        let mut open = true;
+        let mut save = false;
+        egui::Window::new("AI cull settings").open(&mut open).resizable(false).collapsible(false).default_width(460.0).show(ctx, |ui| {
+            let ai = &mut self.ai;
+            let s = &mut ai.settings;
+            ui.horizontal(|ui| {
+                ui.label("Provider:");
+                ui.selectable_value(&mut s.provider, Provider::Gemini, "Google Gemini");
+                ui.selectable_value(&mut s.provider, Provider::OpenAi, "OpenAI-compatible");
+            });
+            ui.separator();
+            egui::Grid::new("ai_settings").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                match s.provider {
+                    Provider::Gemini => {
+                        ui.label("API key");
+                        ui.add(egui::TextEdit::singleline(&mut s.gemini_key).password(true).desired_width(300.0).hint_text("from aistudio.google.com"));
+                        ui.end_row();
+                        ui.label("Model");
+                        ui.add(egui::TextEdit::singleline(&mut s.gemini_model).desired_width(300.0));
+                        ui.end_row();
+                    }
+                    Provider::OpenAi => {
+                        ui.label("Base URL");
+                        ui.add(egui::TextEdit::singleline(&mut s.openai_base).desired_width(300.0));
+                        ui.end_row();
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            for (name, url) in [
+                                ("OpenAI", "https://api.openai.com/v1"),
+                                ("OpenRouter", "https://openrouter.ai/api/v1"),
+                                ("Ollama", "http://localhost:11434/v1"),
+                                ("LM Studio", "http://localhost:1234/v1"),
+                            ] {
+                                if ui.small_button(name).clicked() {
+                                    s.openai_base = url.into();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("API key");
+                        ui.add(egui::TextEdit::singleline(&mut s.openai_key).password(true).desired_width(300.0).hint_text("not needed for a local server"));
+                        ui.end_row();
+                        ui.label("Model");
+                        ui.add(egui::TextEdit::singleline(&mut s.openai_model).desired_width(300.0));
+                        ui.end_row();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!ai.listing, egui::Button::new("List models for this key")).clicked() {
+                    ai.listing = true;
+                    *ai.models.lock().unwrap() = None;
+                    let (s2, slot, ctx2) = (s.clone(), ai.models.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let r = ai_cull::list_models(&s2).map_err(|e| format!("{e:#}"));
+                        *slot.lock().unwrap() = Some(r);
+                        ctx2.request_repaint();
+                    });
+                }
+                if ai.listing && ai.models.lock().unwrap().is_none() {
+                    ui.spinner();
+                }
+            });
+            let models = ai.models.lock().unwrap().clone();
+            if let Some(r) = models {
+                ai.listing = false;
+                match r {
+                    Ok(list) if list.is_empty() => {
+                        ui.label("The key works but no models were listed.");
+                    }
+                    Ok(list) => {
+                        ui.label(RichText::new("Key works. Click a model to use it:").color(Color32::from_rgb(120, 220, 120)));
+                        egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for m in list {
+                                    let cur = s.model() == m;
+                                    if ui.selectable_label(cur, &m).clicked() {
+                                        match s.provider {
+                                            Provider::Gemini => s.gemini_model = m.clone(),
+                                            Provider::OpenAi => s.openai_model = m.clone(),
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
+                    Err(e) => {
+                        ui.label(RichText::new(e).color(red()));
+                    }
+                }
+            }
+            ui.separator();
+            ui.label("What you care about (optional, added to the instructions):");
+            ui.add(egui::TextEdit::multiline(&mut s.taste).desired_rows(2).desired_width(f32::INFINITY).hint_text("e.g. I like moody night skies; reject anything with a tilted horizon"));
+            ui.horizontal(|ui| {
+                ui.label("Upload size");
+                ui.add(egui::Slider::new(&mut s.image_edge, 512..=2048).suffix(" px"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Requests at once");
+                ui.add(egui::Slider::new(&mut s.parallel, 1..=8));
+            });
+            ui.separator();
+            ui.label(
+                RichText::new(
+                    "Downscaled copies of your photos are uploaded to the provider you choose and billed to your key. \
+                     Keys are stored only on this computer.",
+                )
+                .weak()
+                .small(),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    save = true;
+                }
+                if let Some(n) = &ai.saved_note {
+                    ui.label(RichText::new(n).weak());
+                }
+            });
+        });
+        if save {
+            self.ai.saved_note = Some(match self.ai.settings.save() {
+                Ok(()) => "Saved".into(),
+                Err(e) => format!("Could not save: {e:#}"),
+            });
+        }
+        if !open {
+            let _ = self.ai.settings.save();
+            self.ai.settings_open = false;
+            self.ai.saved_note = None;
+        }
+    }
+}

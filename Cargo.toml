@@ -1,0 +1,46 @@
+[package]
+name = "stillscraft"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-or-later"
+description = "Fast photo culling and RAW editing for Linux and Windows"
+repository = "https://github.com/yuvalkolodkingal/stillscraft"
+authors = ["Yuval Kolodkin-Gal"]
+
+[dependencies]
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence"] }
+egui_extras = { version = "0.38", features = ["image"] }
+rawler = "0.8"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp", "gif", "bmp", "avif", "exr", "rayon"] }
+heic-rs = "0.1.5"
+tract-onnx = "0.23"
+fast_image_resize = "5"
+kamadak-exif = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1"
+crossbeam-channel = "0.5"
+rfd = "0.15"
+dirs = "6"
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+blake3 = "1"
+log = "0.4"
+env_logger = "0.11"
+ureq = { version = "3", default-features = false, features = ["json", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+base64 = "0.22"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Image maths is unusable without optimisation; keep debug builds fast to run.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3

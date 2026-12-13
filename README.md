@@ -1,1 +1,87 @@
 # Stillscraft
+
+A fast photo culling and editing app for Linux and Windows, written in Rust.
+
+Stillscraft is the native successor to [photo-studio](https://github.com/yuvalkolodkingal/photo-studio).
+It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and edits carry over in both directions.
+
+## Features
+
+**Culling, built for speed**
+- Add whole folders (or drop them on the window); RAW+JPEG pairs from the camera are shown as one photo.
+- Grid, loupe and compare views. Previews come from the JPEG embedded in RAW files, so even a 24 MP CR3 shows instantly.
+- Lightroom-style keys: `0`–`5` stars, `P`/`X`/`U` flags, `6`–`9` colour labels, `Shift` to apply and advance.
+- Burst detection, focus check (detail relative to the sharpest frame in the burst) and clipping stats.
+- Cull assist marks soft burst frames, blurred, blown out and black frames as suggested rejects. Your own flags are never touched.
+- **AI cull** with your own API key: Google Gemini or any OpenAI-compatible service (OpenAI, OpenRouter, or a local Ollama / LM Studio).
+  Bursts are sent together so the model picks the best frame. Verdicts are stored in the sidecar and only become flags when you press *Apply*.
+
+**Opens almost anything**
+- RAW from all major cameras via [rawler](https://github.com/dnglab/dnglab) (Canon CR3/CR2, Nikon, Sony, Fuji, Olympus, Panasonic, Pentax, DNG, …).
+- HEIF / HEIC, JPEG, PNG, TIFF (8/16-bit), WebP, AVIF, GIF, BMP, OpenEXR.
+
+**Editing**
+- Scene-linear float pipeline: white balance, exposure, contrast, highlights, shadows, whites, blacks, texture, clarity, vibrance, saturation, sharpening, vignette.
+- Crop with aspect presets, straighten, rotate.
+- Masks: brush, linear and radial gradients, luminance range, colour range, **subject** and **sky**, combined with add / subtract / intersect, each with its own local adjustments.
+- Subject detection runs on-device with a bundled U²-Net model; sky detection is a fast colour and gradient flood fill.
+- Before/after split view, unlimited undo, copy and paste settings across photos. Edits are non-destructive.
+
+**Export**
+- Many photos at once to JPEG, PNG, TIFF (8 or 16-bit), WebP, AVIF and BMP, several formats in one go.
+- Resize to a long edge, file name templates (`{name}`, `{seq}`, `{date}`, `{rating}`, `{camera}`), keep or strip metadata.
+
+## Keyboard
+
+| Key | Action |
+| --- | --- |
+| `←` `→` (`↑` `↓` in grid) | Previous / next photo |
+| `0`–`5` | Star rating |
+| `P` / `X` / `U` | Pick / reject / unflag |
+| `Delete` | Reject (files are never deleted) |
+| `` ` `` | Cycle flag |
+| `6` `7` `8` `9` | Red / yellow / green / blue label |
+| `Shift` + any of the above | Apply and go to the next photo |
+| `G` / `E` / `C` / `D` | Library / loupe / compare / develop |
+| `Z`, `Space`, double-click | Toggle 100 % zoom |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / redo |
+| `Ctrl+A` | Select all shown |
+| `Ctrl+Shift+C` / `V` | Copy / paste edit settings |
+| `Ctrl+E` | Export |
+| `Ctrl+O` | Add folders |
+| `\` | Develop: before / after |
+| `R` / `B` / `M` | Develop: crop / brush / masks |
+| `F11` | Full screen |
+| `F1` | All shortcuts |
+
+## AI cull
+
+Open *AI cull → Settings* in the library panel, choose a provider, paste your key and press *List models for this key* to pick a model.
+Keys are stored only on your computer (`~/.config/stillscraft/ai.json` on Linux, `%APPDATA%\stillscraft\ai.json` on Windows),
+or read from `GEMINI_API_KEY` / `OPENAI_API_KEY`. Downscaled copies (1024 px by default) of the photos you judge are uploaded to that provider.
+
+## Download
+
+Builds for Windows and Linux are attached to each [release](https://github.com/yuvalkolodkingal/stillscraft/releases).
+
+## Build from source
+
+Requires Rust 1.88 or newer.
+
+```sh
+# Linux: dialog and windowing libraries
+sudo apt install libgtk-3-dev libxkbcommon-dev
+
+cargo build --release
+./target/release/stillscraft ~/Pictures/trip
+```
+
+On Windows, `cargo build --release` produces `target\release\stillscraft.exe`.
+
+## Licence
+
+Stillscraft is licensed under the GNU AGPL v3.0 or later (see [LICENSE](LICENSE)).
+
+Third-party parts: RAW decoding by rawler (LGPL-2.1), subject detection model U²-Net
+(Qin et al., Apache-2.0, `models/u2netp.onnx`), GUI by egui/eframe (MIT/Apache-2.0).
+Ideas for the culling workflow came from LightCraft (MIT/Apache-2.0).
