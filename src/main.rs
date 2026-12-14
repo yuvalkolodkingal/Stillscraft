@@ -23,6 +23,7 @@ mod pipeline;
 mod presets;
 mod process;
 mod sidecar;
+mod training;
 mod userdata;
 mod view;
 mod xmp;

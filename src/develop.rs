@@ -189,7 +189,12 @@ enum Handle {
 pub struct Develop {
     pub id: usize,
     primary: PathBuf,
+    /// what the fingerprint is taken from (the camera JPEG of a RAW+JPEG pair)
+    preview: PathBuf,
     name: String,
+    /// sliders when the session opened, and the last auto edit suggestion (for the training history)
+    opened: crate::training::Sliders,
+    auto_used: Option<crate::training::Suggestion>,
     tx: Sender<Req>,
     rx: Receiver<Out>,
     pub edits: Edits,
@@ -264,7 +269,10 @@ impl Develop {
         Develop {
             id: e.id,
             primary: e.primary.clone(),
+            preview: e.preview_source().to_path_buf(),
             name: e.name.clone(),
+            opened: crate::training::Sliders::of(&edits),
+            auto_used: None,
             tx,
             rx,
             edits,
@@ -332,6 +340,30 @@ impl Develop {
                 None
             }
         }
+    }
+
+    /// What this session teaches the personal editing model: recorded when you changed the main
+    /// sliders or tried auto edit (even when you then undid it: that says the suggestion was wrong).
+    pub fn history_record(&self) -> Option<crate::training::EditRecord> {
+        let fin = crate::training::Sliders::of(&self.edits);
+        if fin == self.opened && self.auto_used.is_none() {
+            return None;
+        }
+        Some(crate::training::EditRecord {
+            time: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            photo: self.primary.clone(),
+            preview: self.preview.clone(),
+            source: "develop".into(),
+            opened: Some(self.opened),
+            auto: self.auto_used.clone(),
+            final_: fin,
+            unknown: Vec::new(),
+            extra: [("Texture", self.edits.texture), ("Dehaze", self.edits.dehaze), ("Saturation", self.edits.saturation)]
+                .into_iter()
+                .filter(|(_, v)| *v != 0.0)
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        })
     }
 
     fn save(&self) -> anyhow::Result<()> {
@@ -455,6 +487,8 @@ impl Develop {
             self.status = None;
             match r {
                 Ok((e, note)) => {
+                    let mode = if note.starts_with("Auto: algorithmic") { "algorithmic" } else if note.starts_with("Stillscraft model") { "model" } else { "jev" };
+                    self.auto_used = Some(crate::training::Suggestion { mode: mode.into(), sliders: crate::training::Sliders::of(&e) });
                     self.checkpoint();
                     self.edits = e;
                     self.changed();

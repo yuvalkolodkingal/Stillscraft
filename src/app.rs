@@ -534,6 +534,9 @@ impl StillscraftApp {
             if ids.iter().all(|id| self.lib.get(*id).is_some_and(|e| e.label == l)) { Label::None } else { l }
         });
         let (undo, errors) = self.lib.apply(&ids, rating, flag.map(|f| (f, "user")), label);
+        if rating.is_some() || flag.is_some() {
+            self.record_flags(&ids);
+        }
         self.undo.push(undo);
         self.redo.clear();
         if let Some(e) = errors.first() {
@@ -557,6 +560,32 @@ impl StillscraftApp {
         }
     }
 
+    /// Add your own picks, rejects and ratings to the training history, with their burst.
+    fn record_flags(&self, ids: &[usize]) {
+        let mut by_group: HashMap<usize, Vec<PathBuf>> = HashMap::new();
+        let wanted: HashSet<usize> = ids.iter().filter_map(|id| self.lib.get(*id).map(|e| e.burst)).collect();
+        for e in &self.lib.entries {
+            if wanted.contains(&e.burst) {
+                by_group.entry(e.burst).or_default().push(e.primary.clone());
+            }
+        }
+        let t = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let recs = ids
+            .iter()
+            .filter_map(|id| self.lib.get(*id))
+            .map(|e| crate::training::FlagRecord {
+                time: t.clone(),
+                photo: e.primary.clone(),
+                preview: e.preview_source().to_path_buf(),
+                flag: crate::training::flag_name(e.flag).into(),
+                rating: e.rating,
+                group: by_group.get(&e.burst).filter(|g| g.len() > 1).cloned().unwrap_or_default(),
+                source: "user".into(),
+            })
+            .collect();
+        crate::training::record_flags(recs);
+    }
+
     fn undo(&mut self, redo: bool) {
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         if let Some(changes) = from.pop() {
@@ -566,6 +595,13 @@ impl StillscraftApp {
                 .collect();
             to.push(current);
             let errs = self.lib.restore(&changes);
+            // the history must not keep a flag you took back (smart cull's flags are never recorded)
+            let mine: Vec<usize> = changes
+                .iter()
+                .map(|c| c.id)
+                .filter(|id| self.lib.get(*id).is_some_and(|e| e.flag_source.as_deref().is_none_or(|s| s == "user")))
+                .collect();
+            self.record_flags(&mine);
             self.order_dirty = true;
             self.toast(if errs.is_empty() { if redo { "Redone" } else { "Undone" }.to_string() } else { errs[0].clone() });
         }
@@ -851,10 +887,13 @@ impl StillscraftApp {
     /// about them, and the next visit reads the sidecar again (so edits made elsewhere meanwhile,
     /// like pasted settings or a batch auto edit, are not overwritten by an old session).
     pub(crate) fn close_develop(&mut self) {
-        if let Some(mut d) = self.develop.take()
-            && let Some(edited) = d.flush()
-        {
-            self.mark_edited(d.id, edited);
+        if let Some(mut d) = self.develop.take() {
+            if let Some(edited) = d.flush() {
+                self.mark_edited(d.id, edited);
+            }
+            if let Some(r) = d.history_record() {
+                crate::training::record_edit(r);
+            }
         }
     }
 

@@ -130,9 +130,89 @@ pub fn read(raw: &Path) -> Option<(i32, Option<String>, Vec<String>)> {
     Some((rating, label, kw))
 }
 
+/// Develop settings Lightroom Classic or Camera Raw stored in an XMP sidecar (`crs:` values).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CrsDevelop {
+    /// numeric `crs:` values by name without the prefix (`Exposure2012` → 0.35)
+    pub values: std::collections::BTreeMap<String, f32>,
+    /// `As Shot`, `Auto`, `Custom`, ...
+    pub white_balance: Option<String>,
+    /// `xmp:Rating` (-1 = reject)
+    pub rating: Option<i32>,
+}
+
+impl CrsDevelop {
+    /// Whether any of the main develop sliders is set.
+    pub fn has_develop(&self) -> bool {
+        const MAIN: [&str; 14] = [
+            "Exposure2012", "Contrast2012", "Highlights2012", "Shadows2012", "Whites2012", "Blacks2012", "Vibrance", "Clarity2012",
+            "IncrementalTemperature", "IncrementalTint", "Exposure", "Contrast", "Clarity", "Temperature",
+        ];
+        MAIN.iter().any(|k| self.values.get(*k).is_some_and(|v| *v != 0.0)) || self.white_balance.as_deref().is_some_and(|w| !w.eq_ignore_ascii_case("As Shot"))
+    }
+}
+
+/// Parse `crs:` develop values in both XMP layouts: attributes (`crs:Exposure2012="+0.35"`) and
+/// elements (`<crs:Exposure2012>+0.35</crs:Exposure2012>`).
+pub fn parse_develop(d: &str) -> CrsDevelop {
+    let mut out = CrsDevelop::default();
+    let mut put = |name: &str, val: &str| {
+        let val = val.trim();
+        if name == "WhiteBalance" {
+            out.white_balance = Some(val.to_string());
+        } else if let Ok(v) = val.trim_start_matches('+').parse::<f32>() {
+            out.values.entry(name.to_string()).or_insert(v);
+        }
+    };
+    let mut rest = d;
+    while let Some(i) = rest.find("crs:") {
+        let after = &rest[i + 4..];
+        let name: String = after.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        let tail = &after[name.len()..];
+        let is_open_tag = rest[..i].ends_with('<');
+        if let Some(v) = tail.strip_prefix("=\"") {
+            if let Some(end) = v.find('"') {
+                put(&name, &v[..end]);
+            }
+        } else if is_open_tag && let Some(v) = tail.strip_prefix('>') {
+            if let Some(end) = v.find('<') {
+                put(&name, &v[..end]);
+            }
+        }
+        rest = &after[name.len()..];
+    }
+    let rating = {
+        let pat = "xmp:Rating=\"";
+        d.find(pat).and_then(|i| d[i + pat.len()..].split('"').next()).or_else(|| d.find("<xmp:Rating>").and_then(|i| d[i + 12..].split('<').next()))
+    };
+    out.rating = rating.and_then(|r| r.trim().parse().ok());
+    out
+}
+
+/// Develop settings and rating from the XMP next to `raw`, if there is one.
+pub fn read_develop(raw: &Path) -> Option<CrsDevelop> {
+    let d = std::fs::read_to_string(path_for(raw)).ok()?;
+    Some(parse_develop(&d))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_lightroom_develop_values_in_both_layouts() {
+        let a = parse_develop("<rdf:Description crs:Exposure2012=\"+0.35\" crs:WhiteBalance=\"As Shot\" crs:Highlights2012=\"-40\" xmp:Rating=\"3\"/>");
+        assert_eq!(a.values["Exposure2012"], 0.35);
+        assert_eq!(a.values["Highlights2012"], -40.0);
+        assert_eq!(a.white_balance.as_deref(), Some("As Shot"));
+        assert_eq!(a.rating, Some(3));
+        assert!(a.has_develop());
+        let b = parse_develop("<rdf:Description><crs:Shadows2012>+25</crs:Shadows2012><crs:ToneCurveName2012>Linear</crs:ToneCurveName2012><xmp:Rating>-1</xmp:Rating></rdf:Description>");
+        assert_eq!(b.values["Shadows2012"], 25.0);
+        assert!(!b.values.contains_key("ToneCurveName2012"));
+        assert_eq!(b.rating, Some(-1));
+        assert!(!parse_develop("<x xmp:Rating=\"2\"/>").has_develop());
+    }
 
     #[test]
     fn unreadable_xmp_from_another_app_is_not_replaced() {
