@@ -89,6 +89,27 @@ short names like `jev-1.14` are fixed up, and a Jev model picked under *OpenAI-c
 With Jev, each photo gets a keep/maybe/reject decision and a quality level with confidence, and for a burst Jev also picks the best frame;
 image input uses Jev's image mode (`TypeSafe-Danger-Zone-Images`).
 
+## My style (personal models, on your computer)
+
+Stillscraft can learn how *you* cull and edit. Everything runs and stays on your computer; nothing is uploaded.
+
+- **History.** Develop records what auto edit suggested next to what you kept, and every pick, reject and rating
+  you set yourself is recorded with its burst (`~/.local/share/stillscraft/training/`, `%APPDATA%\stillscraft\training\`).
+  Smart cull, the AI cull, batch auto edit and pasted settings are never recorded. *Import past work* adds older
+  `.ps.json` edits and Lightroom / Camera Raw XMP develop settings and ratings from the library's folders.
+- **Image models.** Put `fast.onnx`, `balanced.onnx` and/or `best.onnx` with their `.json` manifests in
+  `~/.local/share/stillscraft/models/` (`STILLSCRAFT_MODELS_DIR` overrides it). *Model size: Auto* runs a two-second
+  speed test once and picks the biggest size your computer keeps up with. Without a model, everything works as before.
+- **Profiles.** *Train* fits a small personal layer in seconds on the CPU, checks it on 1 in 5 held-back photos and
+  says how close it gets. Smart cull then ranks with your culling layer (the hard rules and their reasons stay), and
+  *My style* in Develop and in Process folder edits like you. *Strength* blends your style with the baseline;
+  profiles can be exported and imported, and refit themselves when the model size changes.
+- **Expert edit models** (optional): `edit-guesser.json` and `edit-rater.json` in the same folder give *My style* a
+  first guess from expert edits and a rater that renders small variations and keeps the best-looking one.
+
+Headless helpers: `stillscraft --import-history DIR…`, `--train-profile NAME [--size fast|balanced|best]`,
+`--history-stats`, `--try-auto PHOTO [PROFILE]`, and `--dataset` (renders training data for the edit models).
+
 ## Download
 
 Every [release](https://github.com/yuvalkolodkingal/Stillscraft/releases) has:

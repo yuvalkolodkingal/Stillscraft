@@ -42,6 +42,10 @@ pub struct Mlp {
     /// fingerprint size the network was trained with (`fast`, `balanced` or `best`)
     pub fingerprint: Size,
     pub fingerprint_version: String,
+    /// its own copy of the image model (`<name>.onnx` in the models folder), so the culling side
+    /// can use a model tuned on your picks without changing what this network was trained on
+    #[serde(default)]
+    pub fingerprint_file: Option<String>,
     pub norm: Norm,
     pub layers: Vec<Layer>,
     /// guesser only: names of the editors it learned (one-hot input after the features)
@@ -93,14 +97,25 @@ pub fn rater() -> Option<Arc<Mlp>> {
     cached("edit-rater.json")
 }
 
-/// The fingerprint model a guesser or rater needs (loaded once).
-fn fingerprint_model(size: Size) -> Option<Arc<Loaded>> {
-    if let Some(a) = crate::brain::active().filter(|a| a.size == size) {
+/// The fingerprint model a guesser or rater needs (loaded once), checked against the version it
+/// was trained with.
+fn fingerprint_model(net: &Mlp) -> Option<Arc<Loaded>> {
+    if let Some(a) = crate::brain::active().filter(|a| a.manifest.version == net.fingerprint_version) {
         return Some(a);
     }
-    static M: OnceLock<Mutex<HashMap<Size, Option<Arc<Loaded>>>>> = OnceLock::new();
+    static M: OnceLock<Mutex<HashMap<String, Option<Arc<Loaded>>>>> = OnceLock::new();
+    let stem = net.fingerprint_file.clone().unwrap_or_else(|| net.fingerprint.file().to_string());
     let mut m = M.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
-    m.entry(size).or_insert_with(|| crate::brain::load(size).ok().map(Arc::new)).clone()
+    m.entry(stem.clone())
+        .or_insert_with(|| {
+            let l = crate::brain::load_stem(&stem, net.fingerprint).ok()?;
+            if l.manifest.version != net.fingerprint_version {
+                log::warn!("{stem}: image model {} is not the one the edit models were trained with ({})", l.manifest.version, net.fingerprint_version);
+                return None;
+            }
+            Some(Arc::new(l))
+        })
+        .clone()
 }
 
 /// Numbers describing a rendered candidate (what the rater looks at besides the fingerprint):
@@ -249,7 +264,7 @@ pub fn auto_edit(small: &RgbF, is_raw: bool, base: &Edits, preview: &Path, style
     // 1. the guesser, from a neutral render
     let g = guesser();
     let r = rater();
-    let fp_model = g.as_ref().or(r.as_ref()).and_then(|m| fingerprint_model(m.fingerprint));
+    let fp_model = g.as_ref().or(r.as_ref()).and_then(|m| fingerprint_model(m));
     let neutral_fp = fp_model.as_ref().and_then(|l| {
         let img = render8(&geo, is_raw, &neutral(base));
         Some((l.embed(&img).ok()?, crate::brain::tone(&img)))
@@ -294,6 +309,7 @@ mod tests {
         Mlp {
             fingerprint: Size::Fast,
             fingerprint_version: String::new(),
+            fingerprint_file: None,
             norm: Norm { mean: vec![0.0; inputs], std: vec![1.0; inputs] },
             layers,
             styles: vec![],

@@ -467,6 +467,12 @@ impl StillscraftApp {
                             .on_disabled_hover_text("Add an AI key in AI cull settings")
                             .clicked()
                             .then(|| self.process.mode = EditMode::Ai);
+                        let style = self.brain.active_profile().is_some_and(|p| p.edit.is_some()) || crate::editmodel::guesser().is_some();
+                        ui.add_enabled(style, egui::RadioButton::new(self.process.mode == EditMode::Model, "My style"))
+                            .on_hover_text("Stillscraft's own model with your active profile (set in My style)")
+                            .on_disabled_hover_text("Train a profile in My style first")
+                            .clicked()
+                            .then(|| self.process.mode = EditMode::Model);
                     });
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
@@ -564,7 +570,12 @@ impl StillscraftApp {
             .collect();
         let ai = (content || (self.process.auto_edit && self.process.mode == EditMode::Ai)).then(|| self.ai.settings.clone());
         let c = ctx.clone();
-        self.process.run = Some(process::spawn(jobs, self.process.mode, self.process.skip_edited, ai, move || c.request_repaint()));
+        let style = self
+            .brain
+            .active_profile()
+            .filter(|p| Some(&p.base_model) == self.brain.model_version.as_ref())
+            .and_then(|p| Some((std::sync::Arc::new(p.edit.clone()?), p.strength, p.name.clone())));
+        self.process.run = Some(process::spawn(jobs, self.process.mode, self.process.skip_edited, ai, style, move || c.request_repaint()));
     }
 
     pub(super) fn poll_process(&mut self) {

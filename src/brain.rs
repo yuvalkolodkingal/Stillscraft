@@ -108,11 +108,16 @@ pub fn installed() -> Vec<Size> {
 }
 
 pub fn load(size: Size) -> anyhow::Result<Loaded> {
+    load_stem(size.file(), size)
+}
+
+/// Load `<stem>.onnx` + `<stem>.json` from the models folder (e.g. the copy the edit models use).
+pub fn load_stem(stem: &str, size: Size) -> anyhow::Result<Loaded> {
     let d = models_dir();
-    let manifest: Manifest = serde_json::from_str(&std::fs::read_to_string(d.join(format!("{}.json", size.file())))?)?;
+    let manifest: Manifest = serde_json::from_str(&std::fs::read_to_string(d.join(format!("{stem}.json")))?)?;
     let side = manifest.side;
     let model = tract_onnx::onnx()
-        .model_for_path(d.join(format!("{}.onnx", size.file())))?
+        .model_for_path(d.join(format!("{stem}.onnx")))?
         .with_input_fact(0, f32::fact([1, 3, side, side]).into())?
         .into_optimized()?
         .into_runnable()?;

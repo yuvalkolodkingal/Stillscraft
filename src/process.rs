@@ -68,23 +68,28 @@ pub struct Run {
 pub enum EditMode {
     Algorithmic,
     Ai,
+    /// Stillscraft's own model: the expert guesser and your style (no candidate search, for speed)
+    Model,
 }
 
-pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate::ai_cull::AiSettings>, repaint: impl Fn() + Send + Sync + 'static) -> Run {
+/// The active profile's editing layer, its strength and name.
+pub type Style = Option<(Arc<crate::profiles::EditHead>, f32, String)>;
+
+pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate::ai_cull::AiSettings>, style: Style, repaint: impl Fn() + Send + Sync + 'static) -> Run {
     let (tx, rx) = unbounded();
     let progress = Arc::new(Mutex::new(Progress { done: 0, total: jobs.len(), stopped: None }));
     let cancel = Arc::new(AtomicBool::new(false));
     let threads = match (mode, &ai) {
         (EditMode::Ai, _) | (_, Some(_)) => ai.as_ref().map(|s| s.parallel.max(1)).unwrap_or(1),
         // each full-size RAW decode takes about 0.5 GB: a few at a time is as fast and never runs out of memory
-        (EditMode::Algorithmic, None) => crate::formats::decode_slots(),
+        (EditMode::Algorithmic | EditMode::Model, None) => crate::formats::decode_slots(),
     };
     let queue = Arc::new(Mutex::new(jobs));
     let repaint = Arc::new(repaint);
     let alive = Arc::new(std::sync::atomic::AtomicUsize::new(threads));
     for _ in 0..threads {
-        let (queue, tx, progress, cancel, ai, repaint, alive) =
-            (queue.clone(), tx.clone(), progress.clone(), cancel.clone(), ai.clone(), repaint.clone(), alive.clone());
+        let (queue, tx, progress, cancel, ai, repaint, alive, style) =
+            (queue.clone(), tx.clone(), progress.clone(), cancel.clone(), ai.clone(), repaint.clone(), alive.clone(), style.clone());
         std::thread::spawn(move || {
             loop {
                 if cancel.load(Ordering::Relaxed) {
@@ -93,7 +98,7 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
                 let Some(job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
                 // one bad photo must never take the app down
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::ai_cull::with_cancel(&cancel, || one(&job, mode, skip_edited, ai.as_ref(), &tx))
+                    crate::ai_cull::with_cancel(&cancel, || one(&job, mode, skip_edited, ai.as_ref(), &style, &tx))
                 }))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
                 // Stop pressed while the AI was waiting to retry: not a failure of this photo
@@ -119,7 +124,7 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
     Run { rx, progress, cancel }
 }
 
-fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull::AiSettings>, tx: &Sender<Msg>) -> anyhow::Result<()> {
+fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull::AiSettings>, style: &Style, tx: &Sender<Msg>) -> anyhow::Result<()> {
     // Auto edit first and on its own: the keyword messages below make the UI thread write the
     // sidecar, so nothing here may hold an older copy of it while that happens.
     if job.auto_edit {
@@ -132,6 +137,10 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
             };
             let edits = match mode {
                 EditMode::Algorithmic => crate::auto::algorithmic(&small, is_raw, &base),
+                EditMode::Model => {
+                    let st = style.as_ref().map(|(h, s, n)| (h.as_ref(), *s, n.as_str()));
+                    crate::editmodel::auto_edit(&small, is_raw, &base, &job.preview, st, false)?.0
+                }
                 EditMode::Ai => {
                     let s = ai.ok_or_else(|| anyhow::anyhow!("add an AI key in AI cull settings first"))?;
                     let mut neutral = base.clone();
