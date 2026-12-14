@@ -93,15 +93,37 @@ pub fn sidecar_path(image: &Path) -> PathBuf {
     image.with_file_name(name)
 }
 
+fn bak_path(sidecar: &Path) -> PathBuf {
+    let mut bak = sidecar.as_os_str().to_os_string();
+    bak.push(".bak");
+    PathBuf::from(bak)
+}
+
 fn now() -> String {
     chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f").to_string()
 }
 
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The photo a write was meant for is gone (moved, renamed or put in the Trash after the write was
+/// queued). The write is dropped instead of leaving a stray sidecar where the photo used to be.
+#[derive(Debug)]
+pub struct Gone(pub PathBuf);
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} no longer exists", self.0.display())
+    }
+}
+
+impl std::error::Error for Gone {}
+
 /// Load, change and save the sidecar of `image` without racing other writers.
 pub fn update<T>(image: &Path, f: impl FnOnce(&mut Sidecar) -> T) -> anyhow::Result<T> {
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !image.exists() {
+        return Err(Gone(image.to_path_buf()).into());
+    }
     let mut sc = Sidecar::load(image)?;
     let out = f(&mut sc);
     sc.save(image)?;
@@ -130,6 +152,10 @@ fn writer() -> &'static Writer {
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op));
                     let err = match r {
                         Ok(Ok(())) => None,
+                        Ok(Err(err)) if err.downcast_ref::<Gone>().is_some() => {
+                            log::info!("dropped a write: {err}");
+                            None
+                        }
                         Ok(Err(err)) => Some(format!("{err:#}")),
                         Err(_) => Some("internal error while saving".to_string()),
                     };
@@ -175,6 +201,11 @@ pub fn flush() {
     }
 }
 
+/// Report a write error that happened elsewhere, so it is shown like a background write error.
+pub fn report_error(err: String) {
+    writer().errors.lock().unwrap_or_else(|e| e.into_inner()).push(err);
+}
+
 /// Background write errors since the last call (shown to the user).
 pub fn take_errors() -> Vec<String> {
     std::mem::take(&mut *writer().errors.lock().unwrap_or_else(|e| e.into_inner()))
@@ -207,8 +238,18 @@ impl Sidecar {
             return Ok(sc);
         }
         let text = fs::read_to_string(&sp)?;
-        let v: Value = serde_json::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("{}: invalid JSON ({e}); a backup may exist as .bak", sp.display()))?;
+        let v: Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            // a damaged sidecar (cut short by a crash or a sync conflict) would make the photo
+            // impossible to rate or edit: fall back to the backup kept by the last good save
+            Err(e) => match fs::read_to_string(bak_path(&sp)).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+                Some(v) => {
+                    log::warn!("{}: invalid JSON ({e}), using the backup", sp.display());
+                    v
+                }
+                None => anyhow::bail!("{}: invalid JSON ({e}) and no usable backup", sp.display()),
+            },
+        };
         if let Value::Object(map) = v {
             for (k, v) in map {
                 sc.doc.insert(k, v);
@@ -244,10 +285,11 @@ impl Sidecar {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(text.as_bytes())?;
         }
-        if sp.exists() {
-            let mut bak = sp.clone().into_os_string();
-            bak.push(".bak");
-            let _ = fs::copy(&sp, PathBuf::from(bak));
+        // keep the previous version as the backup, but never replace a good backup with a damaged file
+        if let Ok(old) = fs::read_to_string(&sp)
+            && serde_json::from_str::<Value>(&old).is_ok()
+        {
+            let _ = fs::write(bak_path(&sp), old);
         }
         fs::rename(&tmp, &sp).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
@@ -348,6 +390,29 @@ mod tests {
         assert_eq!(back.flag_source(), Some("user"));
         assert_eq!(back.doc["custom"]["a"], 1);
         assert_eq!(back.active_name(), "film");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_sidecar_falls_back_to_backup_and_missing_photo_is_not_written() {
+        let dir = std::env::temp_dir().join(format!("stillscraft-sc-bak-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("A.jpg");
+        fs::write(&img, b"x").unwrap();
+        update(&img, |sc| sc.set_rating(3)).unwrap();
+        update(&img, |sc| sc.set_rating(4)).unwrap();
+        // cut short by a crash
+        fs::write(sidecar_path(&img), b"{\"rating\": 4, \"fl").unwrap();
+        assert_eq!(Sidecar::load(&img).unwrap().rating(), 3, "the backup is used");
+        update(&img, |sc| sc.set_rating(5)).unwrap();
+        assert_eq!(Sidecar::load(&img).unwrap().rating(), 5);
+        assert_eq!(serde_json::from_str::<Value>(&fs::read_to_string(bak_path(&sidecar_path(&img))).unwrap()).unwrap()["rating"], 3, "a damaged file never replaces the backup");
+        // the photo was moved away: no stray sidecar is created
+        let gone = dir.join("B.jpg");
+        let err = update(&gone, |sc| sc.set_rating(1)).unwrap_err();
+        assert!(err.downcast_ref::<Gone>().is_some());
+        assert!(!sidecar_path(&gone).exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 }

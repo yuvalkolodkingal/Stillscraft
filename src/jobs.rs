@@ -46,6 +46,8 @@ struct State {
     pending: HashMap<(usize, JobKind), (i64, Job)>,
     running: HashSet<(usize, JobKind)>,
     done_ok: HashSet<(usize, JobKind)>,
+    /// running jobs whose result is out of date (the photo was edited meanwhile): thrown away
+    stale: HashSet<(usize, JobKind)>,
     generation: u64,
 }
 
@@ -149,7 +151,7 @@ fn run(job: &Job) -> Done {
 impl Pool {
     pub fn new(threads: usize, repaint: impl Fn() + Send + Sync + 'static) -> Pool {
         let shared = Arc::new((
-            Mutex::new(State { pending: HashMap::new(), running: HashSet::new(), done_ok: HashSet::new(), generation: 0 }),
+            Mutex::new(State { pending: HashMap::new(), running: HashSet::new(), done_ok: HashSet::new(), stale: HashSet::new(), generation: 0 }),
             Condvar::new(),
         ));
         let (tx, rx): (Sender<(u64, Done)>, _) = unbounded();
@@ -179,9 +181,14 @@ impl Pool {
                             .unwrap_or_else(|_| Done::Failed { id: job.id, kind: job.kind, error: "decoder crashed".into() });
                         {
                             let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-                            st.running.remove(&(job.id, job.kind));
+                            let key = (job.id, job.kind);
+                            st.running.remove(&key);
+                            // forgotten while it ran: the app asks again and gets a fresh result
+                            if st.stale.remove(&key) {
+                                continue;
+                            }
                             if st.generation == generation && !matches!(done, Done::Failed { .. }) {
-                                st.done_ok.insert((job.id, job.kind));
+                                st.done_ok.insert(key);
                             }
                         }
                         if tx.send((generation, done)).is_err() {
@@ -220,6 +227,9 @@ impl Pool {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.done_ok.remove(&(id, kind));
         st.pending.remove(&(id, kind));
+        if st.running.contains(&(id, kind)) {
+            st.stale.insert((id, kind));
+        }
     }
 
     /// Drop queued jobs of some kinds (e.g. thumbnails that scrolled off screen).
@@ -232,6 +242,7 @@ impl Pool {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.pending.clear();
         st.done_ok.clear();
+        st.stale.clear();
         st.generation += 1;
     }
 

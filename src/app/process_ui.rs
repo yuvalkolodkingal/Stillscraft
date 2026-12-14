@@ -402,6 +402,7 @@ impl StillscraftApp {
             });
         });
         if let Some(p) = chosen {
+            self.close_develop_of(&ids);
             let mut n = 0;
             for id in &ids {
                 let Some(e) = self.lib.get(*id).cloned() else { continue };
@@ -614,6 +615,8 @@ impl StillscraftApp {
                     self.process.tagged += 1;
                 }
                 process::Msg::Edited(id, edited) => {
+                    // an open develop session of this photo holds the old settings
+                    self.close_develop_of(&[id]);
                     self.mark_edited(id, edited);
                     self.thumbs.remove(&id);
                     self.process.edited += 1;
