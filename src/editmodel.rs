@@ -233,10 +233,10 @@ pub fn search(geo: &RgbF, is_raw: bool, base: &Edits, rater: &Mlp, fp: &[f32], s
 }
 
 /// The personal layer's prediction for a photo (from its camera preview), if a profile can edit.
-pub fn personal(head: &EditHead, preview: &Path) -> Option<Sliders> {
+pub fn personal(head: &EditHead, preview: &Path, algo: &Sliders) -> Option<Sliders> {
     let l = crate::brain::active()?;
     let fp = crate::brain::fingerprint_file(&l, preview, false).ok()?;
-    head.predict(&crate::profiles::edit_input(&fp.v, &fp.tone))
+    head.predict_for(&crate::profiles::edit_input(&fp.v, &fp.tone), algo)
 }
 
 /// Auto (Stillscraft model). `small` is the pre-geometry working copy, `base` the current edits
@@ -264,7 +264,7 @@ pub fn auto_edit(small: &RgbF, is_raw: bool, base: &Edits, preview: &Path, style
     // 2. your style
     let mut anchor = start;
     if let Some((head, strength, name)) = style
-        && let Some(p) = personal(head, preview)
+        && let Some(p) = personal(head, preview, &algo)
     {
         for k in 0..10 {
             anchor.0[k] = start.0[k] + strength * (p.0[k] - start.0[k]);
