@@ -43,6 +43,7 @@ struct WorkerCache {
     ai: AiMasks,
     ai_subject_done: bool,
     ai_sky_done: bool,
+    stage: pipeline::StageCache,
 }
 
 fn geo_key(e: &Edits, full: bool) -> String {
@@ -83,8 +84,8 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
     let _ = tx.send(Out::Loaded { w: full.w, h: full.h, is_raw, small });
     repaint();
     let mut caches = [
-        WorkerCache { key: String::new(), geo: None, ai: AiMasks::default(), ai_subject_done: false, ai_sky_done: false },
-        WorkerCache { key: String::new(), geo: None, ai: AiMasks::default(), ai_subject_done: false, ai_sky_done: false },
+        WorkerCache { key: String::new(), geo: None, ai: AiMasks::default(), ai_subject_done: false, ai_sky_done: false, stage: Default::default() },
+        WorkerCache { key: String::new(), geo: None, ai: AiMasks::default(), ai_subject_done: false, ai_sky_done: false, stage: Default::default() },
     ];
     // newest request of each kind (preview, before, full size); older ones of the same kind are dropped
     let mut pending: Vec<Req> = Vec::new();
@@ -115,6 +116,7 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
             c.ai = AiMasks::default();
             c.ai_subject_done = false;
             c.ai_sky_done = false;
+            c.stage.clear();
         }
         let geo = c.geo.clone().unwrap();
         let wants = |s: &Shape| req.edits.masks.iter().any(|m| m.parts.iter().any(|p| &p.shape == s));
@@ -135,7 +137,13 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
         } else {
             req.edits.clone()
         };
-        let (mut out, mask) = pipeline::render_ext(&geo, is_raw, &edits, &c.ai, req.overlay);
+        // the preview reuses the white balance / noise reduction stage while other sliders move; the
+        // full-size render doesn't keep it (it would hold close to half a gigabyte)
+        let (mut out, mask) = if req.full || req.before {
+            pipeline::render_ext(&geo, is_raw, &edits, &c.ai, req.overlay)
+        } else {
+            pipeline::render_cached(&geo, is_raw, &edits, &c.ai, req.overlay, &mut c.stage)
+        };
         if let Some(m) = mask {
             // red overlay of the selected mask, like Lightroom's
             for (p, a) in out.data.chunks_exact_mut(3).zip(m.data.iter()) {
@@ -193,6 +201,10 @@ pub struct Develop {
     tex_full: Option<(u64, TextureHandle)>,
     tex_before: Option<TextureHandle>,
     last_img: Option<ColorImage>,
+    /// generation of the last preview sent with no mask overlay and no crop tool, so its image looks like the finished photo
+    plain_gen: Option<u64>,
+    /// the newest preview that looks like the finished photo, for the library thumbnail
+    plain_img: Option<ColorImage>,
     hist: [[u32; 256]; 3],
     /// size of the full-resolution image after geometry
     full_size: Option<(usize, usize)>,
@@ -264,6 +276,8 @@ impl Develop {
             tex_full: None,
             tex_before: None,
             last_img: None,
+            plain_gen: None,
+            plain_img: None,
             hist: [[0; 256]; 3],
             full_size: None,
             src_size: None,
@@ -497,6 +511,9 @@ impl Develop {
                             let s = sw.max(sh) as f32 / (WORK_EDGE.min(sw.max(sh))) as f32;
                             self.full_size = Some(((work.0 as f32 * s).round() as usize, (work.1 as f32 * s).round() as usize));
                         }
+                        if self.plain_gen == Some(generation) {
+                            self.plain_img = Some(img.clone());
+                        }
                         self.last_img = Some(img.clone());
                         match &mut self.tex {
                             Some(t) => t.set(img, opts),
@@ -550,6 +567,24 @@ impl Develop {
         });
     }
 
+    /// A small copy of the current preview for the library thumbnail, when it shows the latest settings
+    /// as they will look (no mask overlay, not mid-crop). Saves decoding the RAW again after each autosave.
+    pub fn thumbnail(&self, max_edge: u32) -> Option<image::RgbImage> {
+        let img = self.plain_img.as_ref()?;
+        if self.plain_gen != Some(self.generation) {
+            return None;
+        }
+        let [w, h] = img.size();
+        let rgb: Vec<u8> = img.pixels().iter().flat_map(|c| [c.r(), c.g(), c.b()]).collect();
+        let full = image::RgbImage::from_raw(w as u32, h as u32, rgb)?;
+        let scale = max_edge as f32 / w.max(h) as f32;
+        if scale >= 1.0 {
+            return Some(full);
+        }
+        let (tw, th) = (((w as f32 * scale).round() as u32).max(1), ((h as f32 * scale).round() as u32).max(1));
+        Some(image::imageops::thumbnail(&full, tw, th))
+    }
+
     fn request_renders(&mut self) {
         if self.src_size.is_none() {
             return;
@@ -563,6 +598,7 @@ impl Develop {
         if self.sent.as_ref() != Some(&key) {
             self.generation += 1;
             self.sent = Some(key);
+            self.plain_gen = (overlay.is_none() && self.tool != Tool::Crop).then_some(self.generation);
             let _ = self.tx.send(Req { generation: self.generation, edits: edits.clone(), full: false, overlay, before: false });
             if self.before {
                 let _ = self.tx.send(Req { generation: self.generation, edits: edits.clone(), full: false, overlay: None, before: true });
