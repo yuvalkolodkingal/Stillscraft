@@ -150,12 +150,31 @@ pub fn load_preview(path: &Path, max_edge: u32, want_full: bool) -> anyhow::Resu
         Kind::Raster => decode_raster(&std::fs::read(path)?)?,
     };
     let full_size = (img.width(), img.height());
-    let img = if max_edge > 0 && img.width().max(img.height()) > max_edge {
-        img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
-    } else {
-        img
+    let img = img.into_rgb8();
+    let img = if max_edge > 0 && img.width().max(img.height()) > max_edge { fit_within(img, max_edge) } else { img };
+    Ok(Preview { img, full_size })
+}
+
+/// Shrink to fit within `max_edge` px (same size and filter as `image`'s Triangle resize), using SIMD.
+/// `image`'s own resize is plain scalar code and took most of the time of a thumbnail from a 24 MP JPEG.
+pub fn fit_within(img: image::RgbImage, max_edge: u32) -> image::RgbImage {
+    let (w, h) = img.dimensions();
+    let ratio = (max_edge as f64 / w as f64).min(max_edge as f64 / h as f64);
+    let (tw, th) = (((w as f64 * ratio).round() as u32).max(1), ((h as f64 * ratio).round() as u32).max(1));
+    resize_rgb8(img, tw, th)
+}
+
+pub fn resize_rgb8(img: image::RgbImage, tw: u32, th: u32) -> image::RgbImage {
+    use fast_image_resize as fr;
+    let (w, h) = img.dimensions();
+    let fast = || -> Option<image::RgbImage> {
+        let src = fr::images::ImageRef::new(w, h, img.as_raw(), fr::PixelType::U8x3).ok()?;
+        let mut dst = fr::images::Image::new(tw, th, fr::PixelType::U8x3);
+        let opts = fr::ResizeOptions::new().resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Bilinear));
+        fr::Resizer::new().resize(&src, &mut dst, &opts).ok()?;
+        image::RgbImage::from_raw(tw, th, dst.into_vec())
     };
-    Ok(Preview { img: img.to_rgb8(), full_size })
+    fast().unwrap_or_else(|| image::imageops::resize(&img, tw, th, image::imageops::FilterType::Triangle))
 }
 
 /// Sensor data developed to scene-linear RGB with sRGB/Rec.709 primaries, upright.
@@ -239,6 +258,35 @@ pub fn load_linear(path: &Path) -> anyhow::Result<(RgbF, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(w: u32, h: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(w, h, |x, y| image::Rgb([(x * 7 % 256) as u8, (y * 5 % 256) as u8, ((x + y) % 256) as u8]))
+    }
+
+    #[test]
+    fn fast_resize_matches_the_image_crate() {
+        let img = sample(1200, 800);
+        let ours = fit_within(img.clone(), 384);
+        let theirs = image::DynamicImage::ImageRgb8(img).resize(384, 384, image::imageops::FilterType::Triangle).into_rgb8();
+        assert_eq!(ours.dimensions(), theirs.dimensions());
+        let diff: f64 = ours.as_raw().iter().zip(theirs.as_raw()).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / ours.as_raw().len() as f64;
+        assert!(diff < 3.0, "mean difference {diff}");
+        // portrait, and a size that is already small enough
+        assert_eq!(fit_within(sample(300, 900), 384).dimensions(), (128, 384));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_resize() {
+        let img = sample(6000, 4000);
+        let t = std::time::Instant::now();
+        let a = image::DynamicImage::ImageRgb8(img.clone()).resize(384, 384, image::imageops::FilterType::Triangle);
+        let old = t.elapsed();
+        let t = std::time::Instant::now();
+        let b = fit_within(img, 384);
+        let new = t.elapsed();
+        eprintln!("24 MP to thumbnail: image crate {old:?}, fast_image_resize {new:?} ({}x{} / {}x{})", a.width(), a.height(), b.width(), b.height());
+    }
 
     #[test]
     fn kinds() {

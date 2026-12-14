@@ -275,7 +275,7 @@ pub fn export_one(item: &Item, seq: usize, s: &Settings) -> anyhow::Result<Vec<P
     Ok(written)
 }
 
-/// Export in the background, two photos at a time (a 24 MP photo needs ~300 MB while developing).
+/// Export in the background, a few photos at a time (a 24 MP photo needs ~300 MB while developing).
 pub fn spawn(items: Vec<Item>, s: Settings, progress: Arc<Mutex<Progress>>, cancel: Arc<AtomicBool>, repaint: impl Fn() + Send + Sync + 'static) {
     {
         let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,32 +291,33 @@ pub fn spawn(items: Vec<Item>, s: Settings, progress: Arc<Mutex<Progress>>, canc
             }
         }
         let _finish = Finish(&progress, &repaint);
-        let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(2).build() else {
-            progress.lock().unwrap_or_else(|e| e.into_inner()).errors.push("could not start the export threads".into());
-            return;
-        };
-        pool.scope(|scope| {
-            for (i, item) in items.iter().enumerate() {
-                let progress = progress.clone();
-                let cancel = cancel.clone();
-                let s = &s;
-                let repaint = &repaint;
-                scope.spawn(move |_| {
-                    if cancel.load(Ordering::Relaxed) {
-                        return;
+        // A few photos at a time (each holds a full-size decode in memory), on plain threads so
+        // that each photo's own rendering spreads over every core. A private 2-thread rayon pool
+        // used to cap the rendering of the whole export at 2 cores.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = crate::formats::decode_slots().min(items.len()).max(1);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // one photo that crashes the decoder must not take the whole export down
+                        // (a panic here would also leave the export window stuck on "running")
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| export_one(item, i + 1, &s)))
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
+                        let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                        p.done += 1;
+                        match r {
+                            Ok(paths) => p.written.extend(paths),
+                            Err(e) => p.errors.push(format!("{}: {e:#}", item.primary.display())),
+                        }
+                        drop(p);
+                        repaint();
                     }
-                    // one photo that crashes the decoder must not take the whole export down
-                    // (a panic here would also leave the export window stuck on "running")
-                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| export_one(item, i + 1, s)))
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
-                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
-                    p.done += 1;
-                    match r {
-                        Ok(paths) => p.written.extend(paths),
-                        Err(e) => p.errors.push(format!("{}: {e:#}", item.primary.display())),
-                    }
-                    drop(p);
-                    repaint();
                 });
             }
         });
