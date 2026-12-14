@@ -64,7 +64,7 @@ pub struct Run {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EditMode {
     Algorithmic,
-    Jev,
+    Ai,
 }
 
 pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate::ai_cull::AiSettings>, repaint: impl Fn() + Send + Sync + 'static) -> Run {
@@ -72,7 +72,7 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
     let progress = Arc::new(Mutex::new(Progress { done: 0, total: jobs.len(), stopped: None }));
     let cancel = Arc::new(AtomicBool::new(false));
     let threads = match mode {
-        EditMode::Jev => ai.as_ref().map(|s| s.parallel.max(1)).unwrap_or(1),
+        EditMode::Ai => ai.as_ref().map(|s| s.parallel.max(1)).unwrap_or(1),
         EditMode::Algorithmic => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).clamp(1, 6),
     };
     let queue = Arc::new(Mutex::new(jobs));
@@ -123,8 +123,8 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
         drop(full);
         let edits = match mode {
             EditMode::Algorithmic => crate::auto::algorithmic(&small, is_raw, &base),
-            EditMode::Jev => {
-                let s = ai.ok_or_else(|| anyhow::anyhow!("add a Jev key in AI cull settings first"))?;
+            EditMode::Ai => {
+                let s = ai.ok_or_else(|| anyhow::anyhow!("add an AI key in AI cull settings first"))?;
                 let mut neutral = base.clone();
                 for k in crate::auto::Knob::ALL {
                     *k.get(&mut neutral) = 0.0;
@@ -133,7 +133,7 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
                 let img = crate::pipeline::to_rgb8(&crate::pipeline::render(&geo, is_raw, &neutral, &crate::pipeline::AiMasks::default()));
                 let mut jpeg = Vec::new();
                 image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut jpeg), 88).encode_image(&img)?;
-                let dirs = crate::ai_cull::jev_edit_directions(s, &jpeg)?;
+                let dirs = crate::ai_cull::edit_directions(s, &jpeg)?;
                 crate::auto::guided(&small, is_raw, &base, &dirs)
             }
         };

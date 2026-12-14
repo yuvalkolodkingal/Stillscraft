@@ -290,11 +290,11 @@ impl StillscraftApp {
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
                         ui.radio_value(&mut self.process.mode, EditMode::Algorithmic, "No AI");
-                        let jev = self.ai.settings.jev_ready();
-                        ui.add_enabled(jev, egui::RadioButton::new(self.process.mode == EditMode::Jev, "With Jev"))
-                            .on_disabled_hover_text("Add a Jev key in AI cull settings")
+                        let ready = self.ai.settings.edit_ready();
+                        ui.add_enabled(ready, egui::RadioButton::new(self.process.mode == EditMode::Ai, format!("With AI ({})", self.ai.settings.label())))
+                            .on_disabled_hover_text("Add an AI key in AI cull settings")
                             .clicked()
-                            .then(|| self.process.mode = EditMode::Jev);
+                            .then(|| self.process.mode = EditMode::Ai);
                     });
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
@@ -372,7 +372,7 @@ impl StillscraftApp {
             .filter_map(|id| self.lib.get(*id))
             .map(|e| process::Job::from_entry(e, self.process.categorize, self.process.auto_edit))
             .collect();
-        let ai = (self.process.mode == EditMode::Jev).then(|| self.ai.settings.clone());
+        let ai = (self.process.mode == EditMode::Ai).then(|| self.ai.settings.clone());
         let c = ctx.clone();
         self.process.run = Some(process::spawn(jobs, self.process.mode, self.process.skip_edited, ai, move || c.request_repaint()));
     }

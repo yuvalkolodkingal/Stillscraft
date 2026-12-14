@@ -34,6 +34,8 @@ pub struct AiUi {
     pub models: ModelList,
     pub listing: bool,
     pub saved_note: Option<String>,
+    pub test: Arc<Mutex<Option<Result<String, String>>>>,
+    pub testing: bool,
 }
 
 impl Default for AiUi {
@@ -51,6 +53,8 @@ impl Default for AiUi {
             models: Arc::new(Mutex::new(None)),
             listing: false,
             saved_note: None,
+            test: Arc::new(Mutex::new(None)),
+            testing: false,
         }
     }
 }
@@ -294,7 +298,7 @@ impl StillscraftApp {
                             }
                         }
                         ui.label("");
-                        ui.label(RichText::new("Jev answers fixed questions (keep or reject, quality level, best frame of a burst) with confidence, instead of writing a reason. A Jev key also enables Auto with Jev in Develop.").weak().small());
+                        ui.label(RichText::new("Jev answers fixed questions (keep or reject, quality level, best frame of a burst) with confidence, instead of writing a reason. Use typesafe/jev-1.14 (1.13 cannot see photos).").weak().small());
                         ui.end_row();
                     }
                     Provider::OpenAi => {
@@ -338,7 +342,31 @@ impl StillscraftApp {
                 if ai.listing && ai.models.lock().unwrap().is_none() {
                     ui.spinner();
                 }
+                if ui.add_enabled(!ai.testing, egui::Button::new("Test connection")).on_hover_text("Sends one tiny request with no photos").clicked() {
+                    ai.testing = true;
+                    *ai.test.lock().unwrap() = None;
+                    let (s2, slot, ctx2) = (s.clone(), ai.test.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let r = ai_cull::test_connection(&s2).map_err(|e| format!("{e:#}"));
+                        *slot.lock().unwrap() = Some(r);
+                        ctx2.request_repaint();
+                    });
+                }
+                if ai.testing && ai.test.lock().unwrap().is_none() {
+                    ui.spinner();
+                }
             });
+            if let Some(r) = ai.test.lock().unwrap().clone() {
+                ai.testing = false;
+                match r {
+                    Ok(m) => ui.label(RichText::new(format!("Works: {m} answered.")).color(Color32::from_rgb(120, 220, 120))),
+                    Err(e) => ui.label(RichText::new(e).color(red())),
+                };
+            }
+            if s.provider == Provider::OpenAi && s.openai_model.to_lowercase().contains("jev") {
+                ui.label(RichText::new("Jev is a decision model, not a chat model, so it will be sent through OpenRouter's Decisions API.").weak().small());
+            }
+            ui.label(RichText::new("The AI chosen here is also used by Auto with AI in Develop and Process folder.").weak().small());
             let models = ai.models.lock().unwrap().clone();
             if let Some(r) = models {
                 ai.listing = false;

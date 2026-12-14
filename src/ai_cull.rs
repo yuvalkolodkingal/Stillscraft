@@ -179,6 +179,21 @@ impl AiSettings {
         !key.trim().is_empty() && !self.jev_model_for_host().trim().is_empty()
     }
 
+    /// Ready for "Auto with AI" with the provider chosen in settings.
+    pub fn edit_ready(&self) -> bool {
+        self.ready()
+    }
+
+    /// Short name of the provider and model, for buttons and notes.
+    pub fn label(&self) -> String {
+        let e = effective(self);
+        match e.provider {
+            Provider::Gemini => "Gemini".into(),
+            Provider::OpenAi => e.openai_model.trim().to_string(),
+            Provider::Jev => "Jev".into(),
+        }
+    }
+
     /// Local OpenAI-compatible servers (Ollama, LM Studio) need no key.
     pub fn ready(&self) -> bool {
         !self.model().trim().is_empty()
@@ -337,6 +352,7 @@ const GEMINI: &str = "https://generativelanguage.googleapis.com/v1beta";
 
 /// Model names the key can use (so you never have to guess the current names).
 pub fn list_models(s: &AiSettings) -> anyhow::Result<Vec<String>> {
+    let s = &effective(s);
     match s.provider {
         Provider::Gemini => {
             let v = get(&format!("{GEMINI}/models?pageSize=200"), &[("x-goog-api-key", s.gemini_key.clone())])?;
@@ -358,16 +374,27 @@ pub fn list_models(s: &AiSettings) -> anyhow::Result<Vec<String>> {
             Ok(out)
         }
         Provider::Jev if s.jev_host == JevHost::OpenRouter => {
-            let v = get("https://openrouter.ai/api/v1/models", &[("Authorization", format!("Bearer {}", s.openrouter_key.trim()))])?;
+            // decision models are listed separately from chat models
+            let auth = [("Authorization", format!("Bearer {}", s.openrouter_key.trim()))];
+            let v = get("https://openrouter.ai/api/v1/models?output_modalities=decisions", &auth)
+                .or_else(|_| get("https://openrouter.ai/api/v1/models", &auth))?;
             let mut out: Vec<String> = v["data"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|m| m["id"].as_str())
-                .filter(|id| id.starts_with("typesafe/"))
+                .filter(|id| id.trim_start_matches('~').starts_with("typesafe/"))
                 .map(str::to_string)
                 .collect();
+            for m in OPENROUTER_JEV_MODELS {
+                if !out.iter().any(|x| x == m) {
+                    out.push(m.to_string());
+                }
+            }
+            // 1.13 is text only and cannot see photos
+            out.retain(|m| !m.contains("jev-1.13"));
             out.sort();
+            out.dedup();
             Ok(out)
         }
         Provider::Jev => {
@@ -422,34 +449,48 @@ pub fn parse_verdicts(v: &Value, n: usize, model: &str) -> Vec<Option<Verdict>> 
 
 /// Judge one group of photos (a burst, or a single photo) in one request.
 pub fn judge(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Verdict>>> {
+    let s = &effective(s);
     if s.provider == Provider::Jev {
         return judge_jev(s, images);
     }
-    let b64 = base64::engine::general_purpose::STANDARD;
     let text = prompt(images.len(), &s.taste);
-    let answer = match s.provider {
+    let imgs: Vec<&[u8]> = images.iter().map(Vec::as_slice).collect();
+    let answer = ask_vision(s, &text, &imgs, images.len() > 1)?;
+    let v = extract_json(&answer)?;
+    Ok(parse_verdicts(&v, images.len(), s.model()))
+}
+
+/// Send a prompt and photos to Gemini or an OpenAI-compatible model and return its text answer
+/// (asked for as JSON).
+fn ask_vision(s: &AiSettings, text: &str, images: &[&[u8]], label_photos: bool) -> anyhow::Result<String> {
+    let b64 = base64::engine::general_purpose::STANDARD;
+    match s.provider {
         Provider::Gemini => {
             let mut parts = vec![json!({"text": text})];
             for (i, img) in images.iter().enumerate() {
-                parts.push(json!({"text": format!("Photo {}:", i + 1)}));
+                if label_photos {
+                    parts.push(json!({"text": format!("Photo {}:", i + 1)}));
+                }
                 parts.push(json!({"inline_data": {"mime_type": "image/jpeg", "data": b64.encode(img)}}));
             }
             let body = json!({
                 "contents": [{"role": "user", "parts": parts}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}
             });
-            let url = format!("{GEMINI}/models/{}:generateContent", s.gemini_model.trim());
-            let v = post(&url, &[("x-goog-api-key", s.gemini_key.clone())], &body)?;
+            let url = format!("{GEMINI}/models/{}:generateContent", s.gemini_model.trim().trim_start_matches("models/"));
+            let v = post(&url, &[("x-goog-api-key", s.gemini_key.trim().to_string())], &body)?;
             v.pointer("/candidates/0/content/parts")
                 .and_then(|p| p.as_array())
                 .map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<String>())
                 .filter(|t| !t.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("empty answer: {}", v.pointer("/promptFeedback").unwrap_or(&Value::Null)))?
+                .ok_or_else(|| anyhow::anyhow!("empty answer: {}", v.pointer("/promptFeedback").unwrap_or(&Value::Null)))
         }
         Provider::OpenAi => {
             let mut content = vec![json!({"type": "text", "text": text})];
             for (i, img) in images.iter().enumerate() {
-                content.push(json!({"type": "text", "text": format!("Photo {}:", i + 1)}));
+                if label_photos {
+                    content.push(json!({"type": "text", "text": format!("Photo {}:", i + 1)}));
+                }
                 content.push(json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", b64.encode(img))}}));
             }
             let body = json!({
@@ -463,12 +504,73 @@ pub fn judge(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Ve
                 headers.push(("Authorization", format!("Bearer {}", s.openai_key.trim())));
             }
             let v = post(&format!("{base}/chat/completions"), &headers, &body)?;
-            v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(str::to_string).ok_or_else(|| anyhow::anyhow!("empty answer"))?
+            v.pointer("/choices/0/message/content").and_then(|c| c.as_str()).map(str::to_string).ok_or_else(|| anyhow::anyhow!("empty answer"))
         }
-        Provider::Jev => unreachable!(),
-    };
+        Provider::Jev => anyhow::bail!("Jev takes questions, not a prompt"),
+    }
+}
+
+/// Check the key and model with a tiny request (no photos). Returns what answered.
+pub fn test_connection(s: &AiSettings) -> anyhow::Result<String> {
+    let s = &effective(s);
+    match s.provider {
+        Provider::Jev => {
+            let q = json!({"ok": {"type": "noul", "instructions": "Is this a greeting?", "criteria": {"true": "It greets someone", "false": "It does not"}}});
+            let (_, used) = jev_ask(s, &[Part::Text("Hello there".into())], q)?;
+            Ok(used)
+        }
+        _ => {
+            ask_vision(s, "Reply with this JSON and nothing else: {\"ok\": true}", &[], false)?;
+            Ok(s.model().trim().to_string())
+        }
+    }
+}
+
+/// Which way each setting should move, from the AI chosen in settings (Gemini, an OpenAI-compatible
+/// model, or Jev). The algorithms then decide how far.
+pub fn edit_directions(s: &AiSettings, jpeg: &[u8]) -> anyhow::Result<Vec<(crate::auto::Knob, crate::auto::Dir, f32)>> {
+    let s = &effective(s);
+    if s.provider == Provider::Jev {
+        return jev_edit_directions(s, jpeg);
+    }
+    let mut text = String::from(
+        "You are an expert photo editor. Look at this photo and decide, for each setting below, whether it should go up, \
+         go down, or stay as it is to make the photo look its best while staying natural. Answer with JSON only, in this form: \
+         {\"exposure\": {\"dir\": \"up\", \"confidence\": 0.8}, ...} where dir is \"up\", \"down\" or \"keep\" and confidence is 0 to 1.\nSettings:\n",
+    );
+    for (k, q, up, down) in EDIT_QUESTIONS.iter() {
+        text.push_str(&format!("- {}: {q} up = {up}; down = {down}\n", k.name().to_lowercase()));
+    }
+    if !s.taste.trim().is_empty() {
+        text.push_str(&format!("The photographer's preferences: {}\n", s.taste.trim()));
+    }
+    let answer = ask_vision(s, &text, &[jpeg], false)?;
     let v = extract_json(&answer)?;
-    Ok(parse_verdicts(&v, images.len(), s.model()))
+    let out = parse_edit_directions(&v);
+    if out.is_empty() {
+        anyhow::bail!("the model gave no usable answer");
+    }
+    Ok(out)
+}
+
+fn parse_edit_directions(v: &Value) -> Vec<(crate::auto::Knob, crate::auto::Dir, f32)> {
+    use crate::auto::Dir;
+    let mut out = Vec::new();
+    for (k, ..) in EDIT_QUESTIONS.iter() {
+        let key = k.name().to_lowercase();
+        let Some(a) = v.get(&key).or_else(|| v.get(k.name())) else { continue };
+        let (dir, conf) = match a {
+            Value::String(d) => (d.as_str(), 0.7),
+            _ => (a["dir"].as_str().or(a["direction"].as_str()).unwrap_or("keep"), a["confidence"].as_f64().unwrap_or(0.7)),
+        };
+        let dir = match dir.to_lowercase().as_str() {
+            "up" | "increase" | "more" => Dir::Up,
+            "down" | "decrease" | "less" => Dir::Down,
+            _ => Dir::Keep,
+        };
+        out.push((*k, dir, conf.clamp(0.0, 1.0) as f32));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- Jev (TypeSafe decision model)
@@ -530,13 +632,92 @@ pub fn jev_ask(s: &AiSettings, parts: &[Part], questions: Value) -> anyhow::Resu
                     Part::Jpeg(img) => json!({"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{}", b64.encode(img))}}),
                 })
                 .collect();
-            let body = json!({"model": model, "state": state, "questions": questions});
-            post(OPENROUTER_DECISIONS, &[("Authorization", format!("Bearer {}", s.openrouter_key.trim()))], &body)?
+            let first = openrouter_jev_model(&model);
+            let mut candidates = vec![first.clone()];
+            for m in OPENROUTER_JEV_MODELS {
+                if !candidates.iter().any(|c| c == m) {
+                    candidates.push(m.to_string());
+                }
+            }
+            let mut answer = None;
+            let mut last = None;
+            for m in &candidates {
+                let body = json!({"model": m, "state": state, "questions": questions});
+                match post(OPENROUTER_DECISIONS, &[("Authorization", format!("Bearer {}", s.openrouter_key.trim()))], &body) {
+                    Ok(v) => {
+                        answer = Some(v);
+                        break;
+                    }
+                    // a wrong or retired model name: try the current Jev release before giving up
+                    Err(e) if is_model_error(&e) => last = Some(e.context(format!("OpenRouter has no Jev model “{m}”"))),
+                    Err(e) => return Err(e.context(format!("Jev ({m}) on OpenRouter"))),
+                }
+            }
+            match answer {
+                Some(v) => v,
+                None => return Err(last.unwrap_or_else(|| anyhow::anyhow!("no Jev model answered"))),
+            }
         }
     };
     let used = v["model"].as_str().unwrap_or(&model).to_string();
     Ok((v["answers"].clone(), used))
 }
+
+/// Jev models on OpenRouter carry the maker prefix (`typesafe/jev-1.14`); accept the short forms
+/// people type (`jev-1.14`, `1.14`, `jev-latest`).
+pub fn openrouter_jev_model(m: &str) -> String {
+    let m = m.trim().trim_matches('"');
+    if m.is_empty() {
+        return default_jev_or_model();
+    }
+    if m.contains('/') {
+        return m.to_string();
+    }
+    let short = m.trim_start_matches('~');
+    if short == "jev-latest" || short == "latest" {
+        "~typesafe/jev-latest".into()
+    } else if short.starts_with("jev") {
+        format!("typesafe/{short}")
+    } else {
+        format!("typesafe/jev-{short}")
+    }
+}
+
+fn is_jev_model(m: &str) -> bool {
+    let m = m.trim().to_lowercase();
+    m.contains("typesafe/") || m.starts_with("jev") || m.starts_with("~typesafe")
+}
+
+/// Settings as they will actually be used: a Jev model picked under "OpenAI-compatible" (Jev is not
+/// a chat model, so OpenRouter answers "model does not exist" there) goes to the Decisions API.
+pub fn effective(s: &AiSettings) -> AiSettings {
+    let mut e = s.clone();
+    if e.provider == Provider::OpenAi && is_jev_model(&e.openai_model) {
+        e.provider = Provider::Jev;
+        e.jev_host = JevHost::OpenRouter;
+        if !e.openai_key.trim().is_empty() {
+            e.openrouter_key = e.openai_key.clone();
+        }
+        e.jev_or_model = e.openai_model.clone();
+    }
+    if e.provider == Provider::Jev && e.jev_host == JevHost::OpenRouter {
+        e.jev_or_model = openrouter_jev_model(&e.jev_or_model);
+    }
+    e
+}
+
+/// Errors that mean "this model name is wrong here", as opposed to a bad key or no credits.
+fn is_model_error(e: &anyhow::Error) -> bool {
+    let m = format!("{e:#}").to_lowercase();
+    m.contains("http 404")
+        || (m.contains("model")
+            && ["not exist", "does not exist", "not found", "not a valid", "invalid model", "unknown model", "no endpoints", "not available"]
+                .iter()
+                .any(|k| m.contains(k)))
+}
+
+/// Known Jev releases on OpenRouter that accept images, newest first.
+const OPENROUTER_JEV_MODELS: [&str; 2] = ["typesafe/jev-1.14", "~typesafe/jev-latest"];
 
 const OPENROUTER_DECISIONS: &str = "https://openrouter.ai/api/alpha/decisions";
 
@@ -766,6 +947,43 @@ pub fn spawn(groups: Vec<Vec<Item>>, s: AiSettings, progress: Arc<Mutex<Progress
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn openrouter_jev_names_are_fixed_up() {
+        assert_eq!(openrouter_jev_model("typesafe/jev-1.14"), "typesafe/jev-1.14");
+        assert_eq!(openrouter_jev_model(" jev-1.14 "), "typesafe/jev-1.14");
+        assert_eq!(openrouter_jev_model("1.14"), "typesafe/jev-1.14");
+        assert_eq!(openrouter_jev_model("jev-latest"), "~typesafe/jev-latest");
+        assert_eq!(openrouter_jev_model(""), "typesafe/jev-1.14");
+    }
+
+    #[test]
+    fn jev_under_openai_compatible_goes_to_decisions() {
+        let s = AiSettings { provider: Provider::OpenAi, openai_model: "typesafe/jev-1.14".into(), openai_key: "sk-or-x".into(), ..Default::default() };
+        let e = effective(&s);
+        assert_eq!(e.provider, Provider::Jev);
+        assert_eq!(e.jev_host, JevHost::OpenRouter);
+        assert_eq!(e.openrouter_key, "sk-or-x");
+        let g = AiSettings { provider: Provider::OpenAi, openai_model: "gpt-5.5".into(), ..Default::default() };
+        assert_eq!(effective(&g).provider, Provider::OpenAi);
+    }
+
+    #[test]
+    fn model_errors_are_recognised() {
+        assert!(is_model_error(&anyhow::anyhow!("HTTP 400: Model typesafe/jev does not exist")));
+        assert!(is_model_error(&anyhow::anyhow!("HTTP 404: Not Found")));
+        assert!(!is_model_error(&anyhow::anyhow!("HTTP 401: invalid api key")));
+    }
+
+    #[test]
+    fn edit_directions_from_json() {
+        let v = json!({"exposure": {"dir": "up", "confidence": 0.9}, "contrast": "down", "highlights": {"dir": "keep"}});
+        let d = parse_edit_directions(&v);
+        assert_eq!(d.len(), 3);
+        assert_eq!(d[0].1, crate::auto::Dir::Up);
+        assert_eq!(d[1].1, crate::auto::Dir::Down);
+    }
+
     use super::*;
 
     #[test]

@@ -457,7 +457,7 @@ impl Develop {
         let (tx, rx) = unbounded();
         self.auto_rx = Some(rx);
         self.auto_note = None;
-        self.status = Some(if with_jev { "Asking Jev how to edit…".into() } else { "Auto editing…".into() });
+        self.status = Some(if with_jev { "Asking the AI how to edit…".into() } else { "Auto editing…".into() });
         let base = self.edits.clone();
         let is_raw = self.is_raw;
         let settings = self.ai_settings.clone();
@@ -467,7 +467,7 @@ impl Develop {
                 if !with_jev {
                     return Ok((crate::auto::algorithmic(&small, is_raw, &base), "Auto: algorithmic".into()));
                 }
-                let s = settings.ok_or("Add a Jev key in AI cull settings first")?;
+                let s = settings.ok_or("Add an AI key in AI cull settings first")?;
                 // show Jev the photo with tone and colour reset, so its answers are about the photo
                 let mut neutral = base.clone();
                 for k in crate::auto::Knob::ALL {
@@ -477,14 +477,15 @@ impl Develop {
                 let img = pipeline::to_rgb8(&pipeline::render(&geo, is_raw, &neutral, &AiMasks::default()));
                 let mut jpeg = Vec::new();
                 image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut jpeg), 88).encode_image(&img).map_err(|e| e.to_string())?;
-                let dirs = crate::ai_cull::jev_edit_directions(&s, &jpeg).map_err(|e| format!("Jev: {e:#}"))?;
+                let who = s.label();
+                let dirs = crate::ai_cull::edit_directions(&s, &jpeg).map_err(|e| format!("{who}: {e:#}"))?;
                 let note = dirs
                     .iter()
                     .filter(|d| d.1 != crate::auto::Dir::Keep)
                     .map(|(k, d, c)| format!("{} {} ({:.0}%)", k.name(), if *d == crate::auto::Dir::Up { "up" } else { "down" }, c * 100.0))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let note = if note.is_empty() { "Jev: keep everything as it is".into() } else { format!("Jev: {note}") };
+                let note = if note.is_empty() { format!("{who}: keep everything as it is") } else { format!("{who}: {note}") };
                 Ok((crate::auto::guided(&small, is_raw, &base, &dirs), note))
             })();
             let _ = tx.send(r);
@@ -630,11 +631,12 @@ impl Develop {
                 let ctx = ui.ctx().clone();
                 self.start_auto(&ctx, false);
             }
-            let jev = self.ai_settings.as_ref().is_some_and(|s| s.jev_ready());
+            let ready = self.ai_settings.as_ref().is_some_and(|s| s.edit_ready());
+            let who = self.ai_settings.as_ref().map(|s| s.label()).unwrap_or_else(|| "AI".into());
             if ui
-                .add_enabled(!busy && jev, egui::Button::new("Auto with Jev"))
-                .on_hover_text("Jev decides which settings to change and which way; the algorithms set the amounts")
-                .on_disabled_hover_text("Add a Jev key in AI cull settings")
+                .add_enabled(!busy && ready, egui::Button::new("Auto with AI"))
+                .on_hover_text(format!("{who} decides which settings to change and which way; the algorithms set the amounts. Change the AI in AI cull settings."))
+                .on_disabled_hover_text("Add an AI key (Gemini, OpenAI-compatible or Jev) in AI cull settings")
                 .clicked()
             {
                 let ctx = ui.ctx().clone();
