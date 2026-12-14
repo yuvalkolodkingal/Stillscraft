@@ -92,9 +92,14 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
                 }
                 let Some(job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
                 // one bad photo must never take the app down
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(&job, mode, skip_edited, ai.as_ref(), &tx)))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
-                if let Err(e) = r {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::ai_cull::with_cancel(&cancel, || one(&job, mode, skip_edited, ai.as_ref(), &tx))
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
+                // Stop pressed while the AI was waiting to retry: not a failure of this photo
+                if let Err(e) = r
+                    && !e.is::<crate::ai_cull::Cancelled>()
+                {
                     if e.downcast_ref::<crate::ai_cull::OutOfCredits>().is_some() {
                         cancel.store(true, Ordering::Relaxed);
                         progress.lock().unwrap_or_else(|e| e.into_inner()).stopped = Some(format!("Stopped: out of credits ({e})"));
@@ -287,7 +292,18 @@ pub fn plan(entries: &[&Entry], roots: &[PathBuf]) -> Vec<(usize, Vec<Move>)> {
     out
 }
 
+// Tests point the undo log somewhere private. A thread-local instead of `set_var`: changing the
+// environment while other tests run in parallel is undefined behaviour and made runs flaky.
+#[cfg(test)]
+thread_local! {
+    static TEST_LOG_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn log_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(d) = TEST_LOG_DIR.with(|d| d.borrow().clone()) {
+        return d;
+    }
     if let Some(d) = std::env::var_os("STILLSCRAFT_MOVES_DIR") {
         return PathBuf::from(d);
     }
@@ -388,7 +404,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // keep the test's undo log away from the real one
-        unsafe { std::env::set_var("STILLSCRAFT_MOVES_DIR", dir.join(".moves")) };
+        TEST_LOG_DIR.with(|d| *d.borrow_mut() = Some(dir.join(".moves")));
         let raw = dir.join("IMG_1.CR3");
         std::fs::write(&raw, b"x").unwrap();
         std::fs::write(crate::sidecar::sidecar_path(&raw), b"{}").unwrap();

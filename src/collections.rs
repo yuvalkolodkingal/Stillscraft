@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::library::{Bucket, Filter, FlagFilter};
 use crate::sidecar::Label;
 
+/// Missing fields take their defaults, so a file saved by an older or newer version still loads.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
 pub struct Rules {
     pub flag: FlagFilter,
     pub min_rating: u8,
@@ -19,6 +21,12 @@ pub struct Rules {
     pub date: Option<String>,
     pub bucket: Bucket,
     pub edited_only: bool,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Rules::from_filter(&Filter::default())
+    }
 }
 
 impl Rules {
@@ -84,16 +92,11 @@ fn path() -> PathBuf {
 }
 
 pub fn load() -> Vec<Collection> {
-    std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    crate::userdata::load(&path())
 }
 
 pub fn save(list: &[Collection]) -> anyhow::Result<()> {
-    let p = path();
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    std::fs::write(&p, serde_json::to_vec_pretty(list)?)?;
-    Ok(())
+    crate::userdata::save(&path(), list)
 }
 
 /// Add photos to a collection (no duplicates). Returns how many were new.

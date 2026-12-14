@@ -49,10 +49,26 @@ fn geo_key(e: &Edits, full: bool) -> String {
     format!("{}|{}|{:?}|{full}", e.turns, e.angle, e.crop)
 }
 
+/// Runs the develop worker; a panic (a malformed RAW, a bug in a render step) becomes an error
+/// message instead of leaving the view on "Decoding…" forever.
 fn worker(path: PathBuf, rx: Receiver<Req>, tx: Sender<Out>, repaint: impl Fn()) {
-    let _ = tx.send(Out::Status("Decoding…".into()));
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker_inner(&path, &rx, &tx, &repaint)));
+    if r.is_err() {
+        let _ = tx.send(Out::Error(format!("Internal error while developing this photo (details in {})", crate::crash_log_path().display())));
+        repaint();
+    }
+}
+
+fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, repaint: &impl Fn()) {
+    // a full-size RAW decode takes about 0.5 GB: share the decode slots with export and process,
+    // so flicking through photos in Develop can't start dozens of decodes at once
+    let _slot = crate::formats::decode_slot();
+    // the photo was left while this worker waited for a slot: nothing to do
+    if tx.send(Out::Status("Decoding…".into())).is_err() {
+        return;
+    }
     repaint();
-    let (full, is_raw) = match crate::formats::load_linear(&path) {
+    let (full, is_raw) = match crate::formats::load_linear(path) {
         Ok(v) => v,
         Err(e) => {
             let _ = tx.send(Out::Error(format!("{e:#}")));
@@ -60,6 +76,7 @@ fn worker(path: PathBuf, rx: Receiver<Req>, tx: Sender<Out>, repaint: impl Fn())
             return;
         }
     };
+    drop(_slot);
     let full = Arc::new(full);
     let work = Arc::new(full.downscaled(WORK_EDGE));
     let small = Arc::new(work.downscaled(crate::auto::AUTO_EDGE * 2));
@@ -69,15 +86,26 @@ fn worker(path: PathBuf, rx: Receiver<Req>, tx: Sender<Out>, repaint: impl Fn())
         WorkerCache { key: String::new(), geo: None, ai: AiMasks::default(), ai_subject_done: false, ai_sky_done: false },
         WorkerCache { key: String::new(), geo: None, ai: AiMasks::default(), ai_subject_done: false, ai_sky_done: false },
     ];
-    while let Ok(mut req) = rx.recv() {
-        // only the newest request matters
-        while let Ok(r) = rx.try_recv() {
-            // keep a pending full render unless a newer full one replaces it
-            if req.full && !r.full && r.generation == req.generation {
-                continue;
+    // newest request of each kind (preview, before, full size); older ones of the same kind are dropped
+    let mut pending: Vec<Req> = Vec::new();
+    loop {
+        if pending.is_empty() {
+            match rx.recv() {
+                Ok(r) => pending.push(r),
+                Err(_) => break,
             }
-            req = r;
         }
+        while let Ok(r) = rx.try_recv() {
+            pending.retain(|p| (p.full, p.before) != (r.full, r.before));
+            pending.push(r);
+        }
+        // the preview first (it is what you look at while moving a slider), then before, then full size
+        let i = pending
+            .iter()
+            .position(|p| !p.full && !p.before)
+            .or_else(|| pending.iter().position(|p| p.before))
+            .unwrap_or(0);
+        let req = pending.remove(i);
         let c = &mut caches[req.full as usize];
         let key = geo_key(&req.edits, req.full);
         if c.key != key || c.geo.is_none() {
@@ -277,10 +305,18 @@ impl Develop {
         self.closing = true;
     }
 
-    /// Save now if anything is pending.
-    pub fn flush(&self) {
-        if self.dirty_at.is_some() {
-            let _ = self.save();
+    /// Save now if anything is pending. Returns `Some(edited)` when the sidecar was written, so the
+    /// library can update the photo's thumbnail and "edited" state.
+    pub fn flush(&mut self) -> Option<bool> {
+        self.dirty_at?;
+        self.dirty_at = None;
+        match self.save() {
+            Ok(()) => Some(!self.edits.is_default()),
+            Err(e) => {
+                log::warn!("could not save edits of {}: {e:#}", self.primary.display());
+                crate::sidecar::report_error(format!("{}: could not save edits: {e:#}", self.name));
+                None
+            }
         }
     }
 
@@ -394,9 +430,13 @@ impl Develop {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.auto_rx
-            && let Ok(r) = rx.try_recv()
-        {
+        let auto = self.auto_rx.as_ref().map(|rx| match rx.try_recv() {
+            Ok(r) => Some(r),
+            // the auto edit thread died without answering
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Some(Err("Auto edit failed (internal error)".to_string())),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+        });
+        if let Some(Some(r)) = auto {
             self.auto_rx = None;
             self.status = None;
             match r {
@@ -410,7 +450,19 @@ impl Develop {
                 Err(e) => self.error = Some(e),
             }
         }
-        while let Ok(o) = self.rx.try_recv() {
+        loop {
+            let o = match self.rx.try_recv() {
+                Ok(o) => o,
+                Err(crossbeam_channel::TryRecvError::Empty) => break,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    // the worker is gone: stop showing "Decoding…" and say so once
+                    if self.status.is_some() && self.error.is_none() {
+                        self.error = Some("The photo could not be developed (the background worker stopped)".into());
+                    }
+                    self.status = None;
+                    break;
+                }
+            };
             match o {
                 Out::Loaded { w, h, is_raw, small } => {
                     self.small = Some(small);
@@ -432,6 +484,10 @@ impl Develop {
                             None => self.tex_before = Some(ctx.load_texture("before", img, opts)),
                         }
                     } else if full {
+                        // a full-size render of older settings would block the current one
+                        if generation != self.generation {
+                            continue;
+                        }
                         self.full_size = Some(size);
                         self.tex_full = Some((generation, ctx.load_texture("dev-full", img, opts)));
                     } else {
@@ -516,8 +572,14 @@ impl Develop {
         // full resolution when zoomed in and the sliders have been still for a moment
         let zoomed = !self.zoom.fit && self.zoom.scale > 0.0;
         let still = self.dirty_at.is_none_or(|t| t.elapsed() > Duration::from_millis(350));
-        if zoomed && still && self.tex_full.is_none() && self.last_zoom_change.elapsed() > Duration::from_millis(200) {
-            self.tex_full = Some((u64::MAX, self.tex.clone().expect("preview before full")));
+        // (zooming in while the photo is still decoding: wait for the first preview)
+        if zoomed
+            && still
+            && self.tex_full.is_none()
+            && self.last_zoom_change.elapsed() > Duration::from_millis(200)
+            && let Some(tex) = self.tex.clone()
+        {
+            self.tex_full = Some((u64::MAX, tex));
             let _ = self.tx.send(Req { generation: self.generation, edits, full: true, overlay, before: false });
         }
     }

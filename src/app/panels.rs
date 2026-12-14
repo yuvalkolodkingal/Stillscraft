@@ -896,9 +896,7 @@ impl StillscraftApp {
         let Some(id) = self.cursor else { return };
         let Some(e) = self.lib.get(id).cloned() else { return };
         if self.develop.as_ref().is_none_or(|d| d.id != id) {
-            if let Some(old) = self.develop.take() {
-                old.flush();
-            }
+            self.close_develop();
             self.develop = Some(Develop::open(ui.ctx(), &e));
         }
         let d = self.develop.as_mut().unwrap();

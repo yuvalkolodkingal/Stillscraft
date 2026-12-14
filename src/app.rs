@@ -796,6 +796,7 @@ impl StillscraftApp {
             return;
         };
         let ids: Vec<usize> = if self.selection.is_empty() { self.cursor.into_iter().collect() } else { self.selection.iter().copied().collect() };
+        self.close_develop_of(&ids);
         let mut n = 0;
         for id in ids {
             let Some(e) = self.lib.get(id).cloned() else { continue };
@@ -819,11 +820,31 @@ impl StillscraftApp {
         self.toast(format!("Pasted edit settings to {n} photos"));
     }
 
+    /// Save and close the develop session. Its unsaved slider changes are written, the library learns
+    /// about them, and the next visit reads the sidecar again (so edits made elsewhere meanwhile,
+    /// like pasted settings or a batch auto edit, are not overwritten by an old session).
+    pub(crate) fn close_develop(&mut self) {
+        if let Some(mut d) = self.develop.take()
+            && let Some(edited) = d.flush()
+        {
+            self.mark_edited(d.id, edited);
+        }
+    }
+
+    /// Close the develop session when it shows one of `ids`, before their sidecars change elsewhere.
+    pub(crate) fn close_develop_of(&mut self, ids: &[usize]) {
+        if self.develop.as_ref().is_some_and(|d| ids.contains(&d.id)) {
+            self.close_develop();
+        }
+    }
+
     pub fn mark_edited(&mut self, id: usize, edited: bool) {
         if let Some(e) = self.lib.get_mut(id) {
             e.edited = edited;
         }
         self.thumbs.remove(&id);
+        // an earlier failure was for the old settings: try again
+        self.failed.remove(&(id, JobKind::Thumb));
         self.pool.forget(id, JobKind::Thumb);
     }
 
@@ -856,6 +877,12 @@ impl Drop for SlowFrame {
 }
 
 impl eframe::App for StillscraftApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // edits made in the last half second before quitting
+        self.close_develop();
+        crate::sidecar::flush();
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let s = &self.export.settings;
         let p = Persist {
@@ -901,6 +928,8 @@ impl eframe::App for StillscraftApp {
         if self.view == View::Develop {
             self.develop_view(ui);
         } else {
+            // leaving Develop: save what is pending now, not when you come back
+            self.close_develop();
             if self.view != View::Grid {
                 egui::Panel::right("info").resizable(true).default_size(250.0).show(ui, |ui| self.info_panel(ui));
             }

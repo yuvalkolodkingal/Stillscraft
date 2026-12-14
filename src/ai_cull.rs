@@ -291,6 +291,65 @@ impl std::fmt::Display for OutOfCredits {
 
 impl std::error::Error for OutOfCredits {}
 
+/// The user pressed Stop while a request was waiting to be retried.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "stopped")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// The service could not be reached at all (no connection, wrong address, server down), even after
+/// retrying.
+#[derive(Debug)]
+pub struct Unreachable(pub String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
+
+thread_local! {
+    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` with `cancel` as the Stop button for every request it makes on this thread, so a press of
+/// Stop also ends waits between retries (which could otherwise run for most of a minute).
+pub fn with_cancel<T>(cancel: &Arc<AtomicBool>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Arc<AtomicBool>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            CANCEL.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+    let _reset = Reset(CANCEL.with(|c| c.borrow_mut().replace(cancel.clone())));
+    f()
+}
+
+fn cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|c| c.load(Ordering::Relaxed)))
+}
+
+/// Sleep, waking early when Stop is pressed.
+fn pause(secs: u64) -> anyhow::Result<()> {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < end {
+        if cancelled() {
+            return Err(Cancelled.into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200).min(end.saturating_duration_since(std::time::Instant::now())));
+    }
+    Ok(())
+}
+
 /// POST with retries: 429 (rate limit), 402 (credits held by requests in flight), 5xx and
 /// network errors are retried with growing waits (honouring Retry-After). A 402 that persists
 /// becomes `OutOfCredits` so the caller can stop instead of failing every photo.
@@ -298,6 +357,9 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value) -> anyhow::Result<V
     let waits = [2u64, 5, 12, 25];
     let mut attempt = 0;
     loop {
+        if cancelled() {
+            return Err(Cancelled.into());
+        }
         let mut req = agent().post(url);
         for (k, v) in headers {
             req = req.header(*k, v);
@@ -311,11 +373,11 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value) -> anyhow::Result<V
             }
             Err(e) => {
                 if attempt < waits.len() {
-                    std::thread::sleep(std::time::Duration::from_secs(waits[attempt]));
+                    pause(waits[attempt])?;
                     attempt += 1;
                     continue;
                 }
-                return Err(e.into());
+                return Err(Unreachable(format!("can't reach {}: {e}", host_of(url))).into());
             }
         };
         if (200..300).contains(&status) {
@@ -325,15 +387,23 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value) -> anyhow::Result<V
         let retry = matches!(status, 402 | 408 | 429 | 500 | 502 | 503 | 504 | 529);
         if retry && attempt < waits.len() {
             let wait = retry_after.unwrap_or(waits[attempt]).min(60);
-            std::thread::sleep(std::time::Duration::from_secs(wait));
+            pause(wait)?;
             attempt += 1;
             continue;
         }
-        if status == 402 || (status == 429 && msg.to_lowercase().contains("quota")) {
+        // Gemini's free tier answers a per-minute limit with "quota" too: that one passes on its own,
+        // so it must not stop the whole batch as if the credits were gone
+        let lower = msg.to_lowercase();
+        let per_minute = lower.contains("per minute") || lower.contains("perminute") || lower.contains("per_minute");
+        if status == 402 || (status == 429 && lower.contains("quota") && !per_minute) {
             return Err(OutOfCredits(format!("HTTP {status}: {msg}")).into());
         }
         anyhow::bail!("HTTP {status}: {msg}");
     }
+}
+
+fn host_of(url: &str) -> &str {
+    url.split("://").nth(1).unwrap_or(url).split('/').next().unwrap_or(url)
 }
 
 fn get(url: &str, headers: &[(&str, String)]) -> anyhow::Result<Value> {
@@ -370,7 +440,7 @@ pub fn list_models(s: &AiSettings) -> anyhow::Result<Vec<String>> {
     let s = &effective(s);
     match s.provider {
         Provider::Gemini => {
-            let v = get(&format!("{GEMINI}/models?pageSize=200"), &[("x-goog-api-key", s.gemini_key.clone())])?;
+            let v = get(&format!("{GEMINI}/models?pageSize=200"), &[("x-goog-api-key", s.gemini_key.trim().to_string())])?;
             let mut out: Vec<String> = v["models"]
                 .as_array()
                 .into_iter()
@@ -383,7 +453,7 @@ pub fn list_models(s: &AiSettings) -> anyhow::Result<Vec<String>> {
         }
         Provider::OpenAi => {
             let base = s.openai_base.trim_end_matches('/');
-            let v = get(&format!("{base}/models"), &[("Authorization", format!("Bearer {}", s.openai_key))])?;
+            let v = get(&format!("{base}/models"), &[("Authorization", format!("Bearer {}", s.openai_key.trim()))])?;
             let mut out: Vec<String> = v["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str().map(str::to_string)).collect();
             out.sort();
             Ok(out)
@@ -448,8 +518,10 @@ fn extract_json(text: &str) -> anyhow::Result<Value> {
 pub fn parse_verdicts(v: &Value, n: usize, model: &str) -> Vec<Option<Verdict>> {
     let mut out = vec![None; n];
     let arr = v.get("photos").and_then(|p| p.as_array()).cloned().or_else(|| v.as_array().cloned()).unwrap_or_default();
+    // some models count from 0: then every verdict would land on the next photo and the last be lost
+    let zero_based = arr.iter().any(|item| item.get("index").and_then(|i| i.as_u64()) == Some(0));
     for (pos, item) in arr.iter().enumerate() {
-        let idx = item.get("index").and_then(|i| i.as_u64()).map(|i| i as usize).unwrap_or(pos + 1);
+        let idx = item.get("index").and_then(|i| i.as_u64()).map(|i| i as usize + usize::from(zero_based)).unwrap_or(pos + 1);
         if idx == 0 || idx > n {
             continue;
         }
@@ -857,10 +929,41 @@ fn judge_jev(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Ve
         let (answers, used) = jev_ask(s, &[Part::Jpeg(img)], questions)?;
         Ok(jev_verdict(&answers, &used))
     };
-    let mut out: Vec<Option<Verdict>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = images.iter().map(|img| sc.spawn(|| ask_one(img))).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")))).collect::<anyhow::Result<Vec<_>>>()
-    })?;
+    // a few at a time: the batch already runs several bursts side by side, and a long burst used to
+    // open one connection per frame on top of that
+    let mut answers: Vec<anyhow::Result<Option<Verdict>>> = Vec::with_capacity(images.len());
+    for chunk in images.chunks(4) {
+        std::thread::scope(|sc| {
+            let cancel = CANCEL.with(|c| c.borrow().clone());
+            let hs: Vec<_> = chunk
+                .iter()
+                .map(|img| {
+                    let cancel = cancel.clone();
+                    sc.spawn(move || match &cancel {
+                        Some(c) => with_cancel(c, || ask_one(img)),
+                        None => ask_one(img),
+                    })
+                })
+                .collect();
+            answers.extend(hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")))));
+        });
+    }
+    // one failed frame used to throw away the verdicts of the whole burst; keep the ones that came back
+    // (but a stop, missing credits or a dead service still ends the whole group)
+    let stops = |e: &anyhow::Error| e.is::<OutOfCredits>() || e.is::<Cancelled>() || e.is::<Unreachable>();
+    if let Some(pos) = answers.iter().position(|a| a.as_ref().is_err_and(stops)) {
+        return Err(answers.swap_remove(pos).unwrap_err());
+    }
+    if answers.iter().all(Result::is_err) {
+        return Err(answers.swap_remove(0).unwrap_err());
+    }
+    let mut out: Vec<Option<Verdict>> = answers
+        .into_iter()
+        .map(|a| a.unwrap_or_else(|e| {
+            log::warn!("Jev: one frame of a burst failed: {e:#}");
+            None
+        }))
+        .collect();
     if images.len() > 1 {
         let mut parts = Vec::new();
         let mut criteria = serde_json::Map::new();
@@ -876,7 +979,15 @@ fn judge_jev(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Ve
                 "criteria": criteria
             }
         });
-        let (answers, _) = jev_ask(s, &parts, questions)?;
+        // without an answer here the frames keep their own verdicts
+        let answers = match jev_ask(s, &parts, questions) {
+            Ok((answers, _)) => answers,
+            Err(e) if e.is::<OutOfCredits>() || e.is::<Cancelled>() => return Err(e),
+            Err(e) => {
+                log::warn!("Jev: best-frame question failed: {e:#}");
+                Value::Null
+            }
+        };
         if let Some(best) = answers.pointer("/best/choice").and_then(|c| c.as_str()).and_then(|c| c.strip_prefix("photo_")).and_then(|n| n.parse::<usize>().ok()) {
             for (i, o) in out.iter_mut().enumerate() {
                 let Some(o) = o else { continue };
@@ -982,19 +1093,41 @@ pub fn spawn(groups: Vec<Vec<Item>>, s: AiSettings, progress: Arc<Mutex<Progress
         *p = Progress { total: groups.iter().map(Vec::len).sum(), ..Default::default() };
     }
     std::thread::spawn(move || {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(s.parallel.clamp(1, 12)).build().expect("ai pool");
+        let pool = match rayon::ThreadPoolBuilder::new().num_threads(s.parallel.clamp(1, 12)).build() {
+            Ok(p) => p,
+            Err(e) => {
+                let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
+                p.stopped = Some(format!("Could not start: {e}"));
+                p.finished = true;
+                drop(p);
+                repaint();
+                return;
+            }
+        };
+        // groups in a row that could not reach the service at all; past a few, the rest are not sent
+        let unreachable_in_a_row = std::sync::atomic::AtomicUsize::new(0);
         pool.scope(|scope| {
             for group in &groups {
-                let (progress, cancel, s, repaint) = (progress.clone(), cancel.clone(), &s, &repaint);
+                let (progress, cancel, s, repaint, unreachable_in_a_row) = (progress.clone(), cancel.clone(), &s, &repaint, &unreachable_in_a_row);
                 scope.spawn(move |_| {
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Vec<Option<Verdict>>> {
-                        let imgs = group.iter().map(|it| upload_jpeg(&it.preview_src, s.image_edge)).collect::<anyhow::Result<Vec<_>>>()?;
-                        judge(s, &imgs)
+                        with_cancel(&cancel, || {
+                            let imgs = group.iter().map(|it| upload_jpeg(&it.preview_src, s.image_edge)).collect::<anyhow::Result<Vec<_>>>()?;
+                            judge(s, &imgs)
+                        })
                     }))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
+                    if res.as_ref().is_err_and(|e| e.is::<Cancelled>()) {
+                        return;
+                    }
+                    if res.as_ref().is_err_and(|e| e.is::<Unreachable>()) {
+                        unreachable_in_a_row.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        unreachable_in_a_row.store(0, Ordering::SeqCst);
+                    }
                     let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                     p.done += group.len();
                     match res {
@@ -1014,6 +1147,9 @@ pub fn spawn(groups: Vec<Vec<Item>>, s: AiSettings, progress: Arc<Mutex<Progress
                                     p.stopped = Some(format!("Stopped: the provider says you are out of credits or quota ({c}). Photos judged so far are kept."));
                                 }
                             } else {
+                                if e.is::<Unreachable>() && unreachable_in_a_row.load(Ordering::SeqCst) >= 3 && !cancel.swap(true, Ordering::Relaxed) {
+                                    p.stopped = Some(format!("Stopped: the AI service can't be reached ({e}). Check the connection and the address in settings. Photos judged so far are kept."));
+                                }
                                 p.errors.push(format!("{}: {e:#}", group[0].primary.display()));
                             }
                         }
@@ -1030,6 +1166,27 @@ pub fn spawn(groups: Vec<Vec<Item>>, s: AiSettings, progress: Arc<Mutex<Progress
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn verdict_indexes_from_zero_are_not_shifted() {
+        use serde_json::json;
+        let one = super::parse_verdicts(&json!({"photos": [{"index": 1, "verdict": "pick"}, {"index": 2, "verdict": "reject"}]}), 2, "m");
+        let zero = super::parse_verdicts(&json!({"photos": [{"index": 0, "verdict": "pick"}, {"index": 1, "verdict": "reject"}]}), 2, "m");
+        for v in [one, zero] {
+            assert_eq!(v[0].as_ref().unwrap().verdict, "pick");
+            assert_eq!(v[1].as_ref().unwrap().verdict, "reject");
+        }
+    }
+
+    #[test]
+    fn stop_ends_a_wait_between_retries() {
+        let c = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let t = std::time::Instant::now();
+        let r = super::with_cancel(&c, || super::pause(30));
+        assert!(r.unwrap_err().is::<super::Cancelled>());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!super::cancelled(), "the flag only applies inside with_cancel");
+    }
 
     #[test]
     fn openrouter_jev_names_are_fixed_up() {

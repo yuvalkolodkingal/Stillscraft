@@ -69,7 +69,8 @@ pub fn measure(img: &RgbF) -> Look {
     let q = |f: f32| ys[((n - 1) as f32 * f) as usize];
     // brightness of the content: ignore large pure-black areas (night sky, studio backdrop)
     let first = ys.partition_point(|&y| y < 0.03);
-    let p50 = if n - first >= n / 5 { ys[first + (n - first) / 2] } else { q(0.5) };
+    // (n - first > 0: a tiny all-black crop has no content pixels at all)
+    let p50 = if n - first > 0 && n - first >= n / 5 { ys[first + (n - first) / 2] } else { q(0.5) };
     let cast_rb = if cnt > n / 50 && sg > 0.0 { ((sr / sg) as f32, (sb / sg) as f32) } else { (1.0, 1.0) };
     Look {
         p01: q(0.01),

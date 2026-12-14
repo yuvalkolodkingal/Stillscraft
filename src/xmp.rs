@@ -101,7 +101,12 @@ pub fn write(raw: &Path, rating: u8, flag: Flag, label: Label, keywords: &[Strin
             let d = set_attr(&d, "xmp:Label", if l.is_empty() { None } else { Some(l) });
             set_subject(&d, keywords)
         }
-        _ => fresh(rating_value(rating, flag), l, keywords),
+        // only start a new file when there is none: a file that is locked, not UTF-8 or in a layout
+        // we don't know belongs to another app (Lightroom, Capture One) and must not be replaced
+        Ok(old) if old.trim().is_empty() => fresh(rating_value(rating, flag), l, keywords),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fresh(rating_value(rating, flag), l, keywords),
+        Ok(_) => anyhow::bail!("{}: not a layout Stillscraft can update, left as it is", p.display()),
+        Err(e) => anyhow::bail!("{}: {e}; left as it is", p.display()),
     };
     let tmp = p.with_extension("xmp.part");
     std::fs::write(&tmp, doc)?;
@@ -128,6 +133,24 @@ pub fn read(raw: &Path) -> Option<(i32, Option<String>, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_xmp_from_another_app_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("stillscraft-xmp-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("A.CR3");
+        // not UTF-8: reading it as text fails
+        let theirs: &[u8] = b"<x:xmpmeta>\xff\xfe Lightroom develop settings";
+        std::fs::write(path_for(&raw), theirs).unwrap();
+        assert!(write(&raw, 3, Flag::None, Label::None, &[]).is_err());
+        assert_eq!(std::fs::read(path_for(&raw)).unwrap(), theirs);
+        // no file yet: a new one is made
+        let raw2 = dir.join("B.CR3");
+        write(&raw2, 3, Flag::None, Label::None, &[]).unwrap();
+        assert_eq!(read(&raw2).unwrap().0, 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn writes_and_updates_keeping_other_data() {

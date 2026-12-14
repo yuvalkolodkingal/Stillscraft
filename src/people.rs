@@ -23,15 +23,10 @@ impl PeopleDb {
         dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("stillscraft").join("people.json")
     }
     pub fn load() -> PeopleDb {
-        std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        crate::userdata::load(&Self::path())
     }
     pub fn save(&self) -> anyhow::Result<()> {
-        let p = Self::path();
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d)?;
-        }
-        std::fs::write(p, serde_json::to_string(self)?)?;
-        Ok(())
+        crate::userdata::save(&Self::path(), self)
     }
     /// Name a person (or rename): stored with their descriptor so they are found again later.
     pub fn set_name(&mut self, centroid: &[f32], name: &str) {
