@@ -87,8 +87,12 @@ fn thumb_key(job: &Job) -> String {
 pub fn render_edited(primary: &Path, max_edge: usize) -> anyhow::Result<image::RgbImage> {
     let sc = crate::sidecar::Sidecar::load(primary)?;
     let (edits, _) = crate::edits::Edits::from_stack(&sc.stack());
+    let slot = crate::formats::decode_slot();
     let (lin, is_raw) = crate::formats::load_linear(primary)?;
     let lin = if max_edge > 0 { lin.downscaled(max_edge) } else { lin };
+    if max_edge > 0 {
+        drop(slot); // the rest works on the small copy
+    }
     let geo = crate::pipeline::apply_geometry(&lin, &edits);
     let ai = crate::pipeline::AiMasks {
         subject: edits.masks.iter().any(|m| m.parts.iter().any(|p| p.shape == crate::masks::Shape::Subject)).then(|| crate::ml::subject_mask(&geo)),
@@ -160,7 +164,7 @@ impl Pool {
                     loop {
                         let (job, generation) = {
                             let (lock, cv) = &*shared;
-                            let mut st = lock.lock().unwrap();
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
                                 let best = st.pending.iter().min_by_key(|(_, (p, _))| *p).map(|(k, _)| *k);
                                 if let Some(k) = best {
@@ -174,7 +178,7 @@ impl Pool {
                         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job)))
                             .unwrap_or_else(|_| Done::Failed { id: job.id, kind: job.kind, error: "decoder crashed".into() });
                         {
-                            let mut st = shared.0.lock().unwrap();
+                            let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                             st.running.remove(&(job.id, job.kind));
                             if st.generation == generation && !matches!(done, Done::Failed { .. }) {
                                 st.done_ok.insert((job.id, job.kind));
@@ -192,14 +196,14 @@ impl Pool {
     }
 
     pub fn generation(&self) -> u64 {
-        self.shared.0.lock().unwrap().generation
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).generation
     }
 
     /// Ask for a job; lower priority runs first. Repeating a request only updates its priority.
     pub fn request(&self, job: Job, priority: i64) {
         let key = (job.id, job.kind);
         let (lock, cv) = &*self.shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         if st.running.contains(&key) {
             return;
         }
@@ -209,30 +213,30 @@ impl Pool {
 
     /// Whether a job finished successfully in this generation (so it need not be asked again).
     pub fn is_done(&self, id: usize, kind: JobKind) -> bool {
-        self.shared.0.lock().unwrap().done_ok.contains(&(id, kind))
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).done_ok.contains(&(id, kind))
     }
 
     pub fn forget(&self, id: usize, kind: JobKind) {
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.done_ok.remove(&(id, kind));
         st.pending.remove(&(id, kind));
     }
 
     /// Drop queued jobs of some kinds (e.g. thumbnails that scrolled off screen).
     pub fn drop_pending(&self, kinds: &[JobKind]) {
-        self.shared.0.lock().unwrap().pending.retain(|(_, k), _| !kinds.contains(k));
+        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).pending.retain(|(_, k), _| !kinds.contains(k));
     }
 
     /// Start over (library changed): results of older jobs are ignored.
     pub fn reset(&self) {
-        let mut st = self.shared.0.lock().unwrap();
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.pending.clear();
         st.done_ok.clear();
         st.generation += 1;
     }
 
     pub fn pending_count(&self) -> usize {
-        let st = self.shared.0.lock().unwrap();
+        let st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.pending.len() + st.running.len()
     }
 }

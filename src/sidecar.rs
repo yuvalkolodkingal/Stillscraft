@@ -2,7 +2,11 @@
 //!
 //! The document is kept as raw JSON so keys this app does not understand (versions, snapshots,
 //! masks, looks written by photo-studio) survive a round trip untouched. Writes are atomic: a temp
-//! file is written and fsynced, the previous file is kept as `.bak`, then the temp file replaces it.
+//! file is written, the previous file is kept as `.bak`, then the temp file replaces it.
+//!
+//! Every read-modify-write goes through [`update`], which holds one lock so two threads never lose
+//! each other's changes. The UI thread uses [`queue`]: the write happens on a background thread, so a
+//! slow disk never freezes the app.
 
 use std::fs;
 use std::io::Write;
@@ -93,6 +97,89 @@ fn now() -> String {
     chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f").to_string()
 }
 
+static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Load, change and save the sidecar of `image` without racing other writers.
+pub fn update<T>(image: &Path, f: impl FnOnce(&mut Sidecar) -> T) -> anyhow::Result<T> {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sc = Sidecar::load(image)?;
+    let out = f(&mut sc);
+    sc.save(image)?;
+    Ok(out)
+}
+
+type Op = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
+
+struct Writer {
+    tx: crossbeam_channel::Sender<Op>,
+    pending: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    errors: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn writer() -> &'static Writer {
+    static W: std::sync::OnceLock<Writer> = std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        let (tx, rx) = crossbeam_channel::unbounded::<Op>();
+        let pending = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (p, e) = (pending.clone(), errors.clone());
+        std::thread::Builder::new()
+            .name("stillscraft-sidecars".into())
+            .spawn(move || {
+                for op in rx {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op));
+                    let err = match r {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(format!("{err:#}")),
+                        Err(_) => Some("internal error while saving".to_string()),
+                    };
+                    if let Some(err) = err {
+                        log::warn!("sidecar write failed: {err}");
+                        e.lock().unwrap_or_else(|x| x.into_inner()).push(err);
+                    }
+                    let mut n = p.0.lock().unwrap_or_else(|x| x.into_inner());
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        p.1.notify_all();
+                    }
+                }
+            })
+            .expect("spawn sidecar writer");
+        Writer { tx, pending, errors }
+    })
+}
+
+/// Run a write in the background, in order with every other queued write.
+pub fn queue_op(op: impl FnOnce() -> anyhow::Result<()> + Send + 'static) {
+    let w = writer();
+    *w.pending.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    if w.tx.send(Box::new(op)).is_err() {
+        let mut n = w.pending.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+    }
+}
+
+/// Change the sidecar of `image` in the background.
+pub fn queue(image: &Path, f: impl FnOnce(&mut Sidecar) + Send + 'static) {
+    let image = image.to_path_buf();
+    queue_op(move || update(&image, f));
+}
+
+/// Wait until every queued write is on disk (before moving files, and on exit).
+pub fn flush() {
+    let w = writer();
+    let mut n = w.pending.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *n > 0 {
+        let (g, _) = w.pending.1.wait_timeout(n, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
+        n = g;
+    }
+}
+
+/// Background write errors since the last call (shown to the user).
+pub fn take_errors() -> Vec<String> {
+    std::mem::take(&mut *writer().errors.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// One image's sidecar document.
 #[derive(Clone, Debug)]
 pub struct Sidecar {
@@ -156,7 +243,6 @@ impl Sidecar {
         {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(text.as_bytes())?;
-            f.sync_all()?;
         }
         if sp.exists() {
             let mut bak = sp.clone().into_os_string();

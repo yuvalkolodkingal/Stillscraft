@@ -332,6 +332,24 @@ impl Library {
     }
 
     /// Add scanned entries (from a background scan), skipping files already present.
+    /// Add entries built off the UI thread (see `build_entries`); photos already known are skipped.
+    pub fn add_entries(&mut self, built: Vec<Entry>) -> usize {
+        let known: std::collections::HashSet<PathBuf> =
+            self.entries.iter().flat_map(|e| e.files().into_iter().map(Path::to_path_buf)).collect();
+        let mut n = 0;
+        for mut e in built {
+            if e.files().iter().any(|f| known.contains(*f)) {
+                continue;
+            }
+            e.id = self.next_id;
+            self.next_id += 1;
+            self.entries.push(e);
+            n += 1;
+        }
+        self.reindex();
+        n
+    }
+
     pub fn add_files(&mut self, files: Vec<PathBuf>) -> usize {
         let known: std::collections::HashSet<PathBuf> =
             self.entries.iter().flat_map(|e| e.files().into_iter().map(Path::to_path_buf)).collect();
@@ -350,7 +368,16 @@ impl Library {
         self.reindex();
     }
 
+    /// Sort, and regroup only when the order really changed (regrouping is the slow part).
     pub fn sort(&mut self, by: SortBy) {
+        if self.sort_only(by) {
+            self.regroup();
+        }
+    }
+
+    /// Sort without regrouping; true when the order changed.
+    pub fn sort_only(&mut self, by: SortBy) -> bool {
+        let before: Vec<usize> = self.entries.iter().map(|e| e.id).collect();
         match by {
             SortBy::CaptureTime | SortBy::Newest => self.entries.sort_by(|a, b| a.time_key().cmp(&b.time_key()).then_with(|| a.name.cmp(&b.name))),
             SortBy::Name => self.entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
@@ -366,7 +393,7 @@ impl Library {
             }
         }
         self.reindex();
-        self.regroup();
+        self.entries.iter().map(|e| e.id).ne(before.iter().copied())
     }
 
     /// Recompute bursts (1 s gap) and reject suggestions in the current order.
@@ -523,18 +550,27 @@ impl Library {
 /// Capture One, darktable and Bridge read.
 pub static WRITE_XMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Save rating, flag, label and keywords to the sidecars (and XMP). The write happens in the
+/// background so the UI never waits on the disk; errors show up via `sidecar::take_errors`.
 pub fn write_state(e: &Entry) -> anyhow::Result<()> {
-    for f in e.files() {
-        let mut sc = Sidecar::load(f)?;
-        sc.set_rating(e.rating);
-        sc.set_flag(e.flag, e.flag_source.as_deref().unwrap_or("user"));
-        sc.set_label(e.label);
-        sc.set_tags(&e.keywords);
-        sc.save(f)?;
-    }
-    if WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed) && e.kind == Kind::Raw {
-        crate::xmp::write(&e.primary, e.rating, e.flag, e.label, &e.keywords)?;
-    }
+    let files: Vec<PathBuf> = e.files().into_iter().map(Path::to_path_buf).collect();
+    let (rating, flag, label, keywords) = (e.rating, e.flag, e.label, e.keywords.clone());
+    let source = e.flag_source.clone().unwrap_or_else(|| "user".into());
+    let xmp = (WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed) && e.kind == Kind::Raw).then(|| e.primary.clone());
+    crate::sidecar::queue_op(move || {
+        for f in &files {
+            crate::sidecar::update(f, |sc| {
+                sc.set_rating(rating);
+                sc.set_flag(flag, &source);
+                sc.set_label(label);
+                sc.set_tags(&keywords);
+            })?;
+        }
+        if let Some(p) = xmp {
+            crate::xmp::write(&p, rating, flag, label, &keywords)?;
+        }
+        Ok(())
+    });
     Ok(())
 }
 
@@ -561,12 +597,14 @@ mod tests {
         assert!(pair.primary.ends_with("IMG_0001.CR3"));
         let (undo, errs) = lib.apply(&[pair.id], Some(4), Some((Flag::Pick, "user")), None);
         assert!(errs.is_empty());
+        crate::sidecar::flush();
         for f in pair.files() {
             let sc = Sidecar::load(f).unwrap();
             assert_eq!(sc.rating(), 4);
             assert_eq!(sc.flag(), Flag::Pick);
         }
         lib.restore(&undo);
+        crate::sidecar::flush();
         assert_eq!(Sidecar::load(&pair.primary).unwrap().rating(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -51,6 +51,8 @@ pub struct ProcessUi {
     pub edited: usize,
     pub categorized: usize,
     pub tagged: usize,
+    /// date-folder preview, recomputed only when the photos change (it touches the disk)
+    pub plan_cache: Option<(u64, usize, usize, Option<std::path::PathBuf>)>,
 }
 
 impl Default for ProcessUi {
@@ -71,6 +73,7 @@ impl Default for ProcessUi {
             edited: 0,
             categorized: 0,
             tagged: 0,
+            plan_cache: None,
         }
     }
 }
@@ -402,15 +405,17 @@ impl StillscraftApp {
             let mut n = 0;
             for id in &ids {
                 let Some(e) = self.lib.get(*id).cloned() else { continue };
-                if let Ok(mut sc) = crate::sidecar::Sidecar::load(&e.primary) {
+                let pe = p.edits.clone();
+                let res = crate::sidecar::update(&e.primary, move |sc| {
                     let (own, _) = crate::edits::Edits::from_stack(&sc.stack());
-                    let ed = crate::presets::apply(&p.edits, &own);
+                    let ed = crate::presets::apply(&pe, &own);
                     sc.set_stack(ed.to_stack(&sc.stack()));
-                    if sc.save(&e.primary).is_ok() {
-                        n += 1;
-                        self.mark_edited(*id, !ed.is_default());
-                        self.thumbs.remove(id);
-                    }
+                    ed.is_default()
+                });
+                if let Ok(default) = res {
+                    n += 1;
+                    self.mark_edited(*id, !default);
+                    self.thumbs.remove(id);
                 }
             }
             self.toast(format!("Preset “{}” applied to {n} photos", p.name));
@@ -473,24 +478,40 @@ impl StillscraftApp {
                 });
                 ui.checkbox(&mut self.process.organize, "Sort into date folders (Year / Year-Month-Day)");
                 if self.process.organize {
-                    let entries: Vec<&Entry> = ids.iter().filter_map(|id| self.lib.get(*id)).collect();
-                    let plan = process::plan(&entries, &self.lib.folders);
-                    let files: usize = plan.iter().map(|(_, m)| m.len()).sum();
-                    ui.label(
-                        RichText::new(format!(
-                            "{} photos ({files} files with sidecars) will move inside their library folder. Undo with the button below, even after a restart.",
-                            plan.len()
-                        ))
-                        .weak(),
-                    );
-                    if let Some((_, m)) = plan.first() {
-                        ui.label(RichText::new(format!("e.g. {}", m[0].to.display())).weak().small());
+                    let key = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        for id in &ids {
+                            if let Some(e) = self.lib.get(*id) {
+                                e.primary.hash(&mut h);
+                                e.time_key().hash(&mut h);
+                            }
+                        }
+                        h.finish()
+                    };
+                    if self.process.plan_cache.as_ref().is_none_or(|c| c.0 != key) {
+                        let entries: Vec<&Entry> = ids.iter().filter_map(|id| self.lib.get(*id)).collect();
+                        let plan = process::plan(&entries, &self.lib.folders);
+                        let files: usize = plan.iter().map(|(_, m)| m.len()).sum();
+                        let example = plan.iter().find_map(|(_, m)| m.first()).map(|m| m.to.clone());
+                        self.process.plan_cache = Some((key, plan.len(), files, example));
+                    }
+                    if let Some((_, n, files, example)) = &self.process.plan_cache {
+                        ui.label(
+                            RichText::new(format!(
+                                "{n} photos ({files} files with sidecars) will move inside their library folder. Undo with the button below, even after a restart."
+                            ))
+                            .weak(),
+                        );
+                        if let Some(p) = example {
+                            ui.label(RichText::new(format!("e.g. {}", p.display())).weak().small());
+                        }
                     }
                 }
             });
             ui.separator();
             if let Some(run) = &self.process.run {
-                let p = run.progress.lock().unwrap().clone();
+                let p = run.progress.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 ui.add(egui::ProgressBar::new(p.done as f32 / p.total.max(1) as f32).text(format!("{} of {}", p.done, p.total)));
                 if let Some(s) = &p.stopped {
                     ui.label(RichText::new(s).color(Color32::from_rgb(240, 120, 90)));
@@ -587,10 +608,9 @@ impl StillscraftApp {
                     if let Err(err) = crate::library::write_state(&e) {
                         self.process.errors.push(format!("{}: {err}", e.name));
                     }
-                    if let Ok(mut sc) = crate::sidecar::Sidecar::load(&primary) {
+                    crate::sidecar::queue(&primary, move |sc| {
                         sc.doc.insert("content_tags".into(), serde_json::json!(tags));
-                        let _ = sc.save(&primary);
-                    }
+                    });
                     self.process.tagged += 1;
                 }
                 process::Msg::Edited(id, edited) => {
@@ -611,6 +631,9 @@ impl StillscraftApp {
     fn finish_process(&mut self) {
         let mut moved = 0;
         if self.process.organize {
+            // pending sidecar writes must land before their photos move
+            crate::sidecar::flush();
+            self.process.plan_cache = None;
             let entries: Vec<&Entry> = self.process.ids.iter().filter_map(|id| self.lib.get(*id)).collect();
             let plan = process::plan(&entries, &self.lib.folders);
             let (done, errors) = process::execute(&plan);
@@ -664,6 +687,8 @@ impl StillscraftApp {
     }
 
     fn undo_organize(&mut self) {
+        crate::sidecar::flush();
+        self.process.plan_cache = None;
         match process::undo_last() {
             Ok(back) => {
                 let by_from: std::collections::HashMap<&std::path::Path, &process::Move> = back.iter().map(|m| (m.from.as_path(), m)).collect();

@@ -99,8 +99,11 @@ pub struct StillscraftApp {
     redo: Vec<Vec<Change>>,
     zoom: Zoom,
     toast: Option<(String, Instant)>,
-    scan_rx: Receiver<(PathBuf, Vec<PathBuf>)>,
-    scan_tx: crossbeam_channel::Sender<(PathBuf, Vec<PathBuf>)>,
+    scan_rx: Receiver<(PathBuf, Vec<Entry>)>,
+    scan_tx: crossbeam_channel::Sender<(PathBuf, Vec<Entry>)>,
+    regroup_pending: bool,
+    last_regroup: Instant,
+    regroup_cost: Duration,
     scanning: usize,
     meta_pending: usize,
     last_sort: Instant,
@@ -206,6 +209,9 @@ impl StillscraftApp {
             scanning: 0,
             meta_pending: 0,
             last_sort: Instant::now(),
+            regroup_pending: false,
+            last_regroup: Instant::now(),
+            regroup_cost: Duration::ZERO,
             develop: None,
             export: ExportUi {
                 open: false,
@@ -279,8 +285,10 @@ impl StillscraftApp {
         self.scanning += 1;
         let tx = self.scan_tx.clone();
         std::thread::spawn(move || {
+            // reading thousands of sidecars is slow on some disks: do it here, not on the UI thread
             let files = crate::library::scan_folder(&folder);
-            let _ = tx.send((folder, files));
+            let built = crate::library::build_entries(files, 0);
+            let _ = tx.send((folder, built));
         });
     }
 
@@ -298,13 +306,13 @@ impl StillscraftApp {
     // ------------------------------------------------------------------ background results
 
     fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok((folder, files)) = self.scan_rx.try_recv() {
+        while let Ok((folder, built)) = self.scan_rx.try_recv() {
             self.scanning = self.scanning.saturating_sub(1);
             if !self.lib.folders.contains(&folder) {
                 continue;
             }
             let before: HashSet<usize> = self.lib.entries.iter().map(|e| e.id).collect();
-            let n = self.lib.add_files(files);
+            let n = self.lib.add_entries(built);
             let new: Vec<Job> = self.lib.entries.iter().filter(|e| !before.contains(&e.id)).map(|e| self.job(e, JobKind::Meta)).collect();
             for (i, j) in new.into_iter().enumerate() {
                 self.pool.request(j, 1_000_000 + i as i64);
@@ -377,10 +385,29 @@ impl StillscraftApp {
         }
         // sort by capture time once metadata arrives (at most twice a second while loading)
         if self.meta_pending == 0 && self.last_sort.elapsed() > Duration::from_millis(500) && self.order_dirty {
-            self.lib.sort(self.sort);
+            if self.lib.sort_only(self.sort) {
+                self.regroup_pending = true;
+            }
             self.last_sort = Instant::now();
-        } else if regroup {
+        }
+        if regroup {
+            self.regroup_pending = true;
+        }
+        // regrouping looks at the whole library (bursts, duplicates, people): while thumbnails stream
+        // in, do it now and then, not every frame, so big libraries stay smooth
+        if self.regroup_pending && self.last_regroup.elapsed() > (self.regroup_cost * 8).max(Duration::from_millis(1500)) {
+            let t = Instant::now();
             self.lib.regroup();
+            self.regroup_cost = t.elapsed();
+            self.last_regroup = Instant::now();
+            self.regroup_pending = false;
+            self.order_dirty = true;
+            self.last_sort = Instant::now();
+        } else if self.regroup_pending {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        for err in crate::sidecar::take_errors().into_iter().take(1) {
+            self.toast(format!("Could not save: {err}"));
         }
         if self.order_dirty {
             self.rebuild_order();
@@ -510,6 +537,10 @@ impl StillscraftApp {
     /// (pick + 5 stars), rejects blurry, closed-eye, badly exposed and duplicate frames. Photos you
     /// flagged yourself are never touched.
     fn smart_cull(&mut self) {
+        if self.regroup_pending {
+            self.lib.regroup();
+            self.regroup_pending = false;
+        }
         let ids: Vec<usize> = self.order.clone();
         let assess: Vec<Option<crate::cull::Assessment>> = ids.iter().map(|id| self.lib.get(*id).and_then(|e| e.assess.clone())).collect();
         let target = self.cull.use_target.then_some(self.cull.target);
@@ -753,19 +784,21 @@ impl StillscraftApp {
         let mut n = 0;
         for id in ids {
             let Some(e) = self.lib.get(id).cloned() else { continue };
-            if let Ok(mut sc) = crate::sidecar::Sidecar::load(&e.primary) {
-                // crop and brush strokes are specific to one photo; everything else carries over
+            // crop and brush strokes are specific to one photo; everything else carries over
+            let ed = edits.clone();
+            let res = crate::sidecar::update(&e.primary, move |sc| {
                 let (own, _) = crate::edits::Edits::from_stack(&sc.stack());
-                let mut ed = edits.clone();
+                let mut ed = ed;
                 ed.crop = own.crop;
                 ed.angle = own.angle;
                 ed.turns = own.turns;
                 let stack = ed.to_stack(&sc.stack());
                 sc.set_stack(stack);
-                if sc.save(&e.primary).is_ok() {
-                    n += 1;
-                    self.mark_edited(id, !ed.is_default());
-                }
+                ed.is_default()
+            });
+            if let Ok(default) = res {
+                n += 1;
+                self.mark_edited(id, !default);
             }
         }
         self.toast(format!("Pasted edit settings to {n} photos"));
@@ -795,6 +828,18 @@ impl StillscraftApp {
     }
 }
 
+/// Logs frames that keep the window from responding (`RUST_LOG=warn`, the default).
+struct SlowFrame(Instant);
+
+impl Drop for SlowFrame {
+    fn drop(&mut self) {
+        let t = self.0.elapsed();
+        if t > Duration::from_millis(250) {
+            log::warn!("slow frame: {} ms", t.as_millis());
+        }
+    }
+}
+
 impl eframe::App for StillscraftApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let s = &self.export.settings;
@@ -818,7 +863,9 @@ impl eframe::App for StillscraftApp {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         let ctx = ui.ctx().clone();
+        let _slow = SlowFrame(frame_start);
         self.poll(&ctx);
         self.poll_ai();
         self.poll_process();

@@ -76,7 +76,8 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
     let cancel = Arc::new(AtomicBool::new(false));
     let threads = match (mode, &ai) {
         (EditMode::Ai, _) | (_, Some(_)) => ai.as_ref().map(|s| s.parallel.max(1)).unwrap_or(1),
-        (EditMode::Algorithmic, None) => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).clamp(1, 6),
+        // each full-size RAW decode takes about 0.5 GB: a few at a time is as fast and never runs out of memory
+        (EditMode::Algorithmic, None) => crate::formats::decode_slots(),
     };
     let queue = Arc::new(Mutex::new(jobs));
     let repaint = Arc::new(repaint);
@@ -89,16 +90,19 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
-                let Some(job) = queue.lock().unwrap().pop() else { break };
-                if let Err(e) = one(&job, mode, skip_edited, ai.as_ref(), &tx) {
+                let Some(job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
+                // one bad photo must never take the app down
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(&job, mode, skip_edited, ai.as_ref(), &tx)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
+                if let Err(e) = r {
                     if e.downcast_ref::<crate::ai_cull::OutOfCredits>().is_some() {
                         cancel.store(true, Ordering::Relaxed);
-                        progress.lock().unwrap().stopped = Some(format!("Stopped: out of credits ({e})"));
+                        progress.lock().unwrap_or_else(|e| e.into_inner()).stopped = Some(format!("Stopped: out of credits ({e})"));
                     }
                     let name = job.primary.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let _ = tx.send(Msg::Failed(format!("{name}: {e:#}")));
                 }
-                progress.lock().unwrap().done += 1;
+                progress.lock().unwrap_or_else(|e| e.into_inner()).done += 1;
                 repaint();
             }
             if alive.fetch_sub(1, Ordering::SeqCst) == 1 {
@@ -116,9 +120,11 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
     if job.auto_edit {
         let (base, _) = Edits::from_stack(&crate::sidecar::Sidecar::load(&job.primary)?.stack());
         if !(skip_edited && !base.is_default()) {
-            let (full, is_raw) = crate::formats::load_linear(&job.primary)?;
-            let small = full.downscaled(crate::auto::AUTO_EDGE * 2);
-            drop(full);
+            let (small, is_raw) = {
+                let _slot = crate::formats::decode_slot();
+                let (full, is_raw) = crate::formats::load_linear(&job.primary)?;
+                (full.downscaled(crate::auto::AUTO_EDGE * 2), is_raw)
+            };
             let edits = match mode {
                 EditMode::Algorithmic => crate::auto::algorithmic(&small, is_raw, &base),
                 EditMode::Ai => {
@@ -136,10 +142,10 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
                 }
             };
             // read the sidecar again right before writing, so nothing written meanwhile is lost
-            let mut sc = crate::sidecar::Sidecar::load(&job.primary)?;
-            let stack = edits.to_stack(&sc.stack());
-            sc.set_stack(stack);
-            sc.save(&job.primary)?;
+            crate::sidecar::update(&job.primary, |sc| {
+                let stack = edits.to_stack(&sc.stack());
+                sc.set_stack(stack);
+            })?;
             let _ = tx.send(Msg::Edited(job.id, !edits.is_default()));
         }
     }

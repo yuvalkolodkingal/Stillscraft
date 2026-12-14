@@ -216,6 +216,7 @@ fn bytemuck_u16(v: &[u16]) -> &[u8] {
 pub fn export_one(item: &Item, seq: usize, s: &Settings) -> anyhow::Result<Vec<PathBuf>> {
     let sc = crate::sidecar::Sidecar::load(&item.primary)?;
     let (edits, _) = crate::edits::Edits::from_stack(&sc.stack());
+    let _slot = crate::formats::decode_slot();
     let (lin, is_raw) = crate::formats::load_linear(&item.primary)?;
     let geo = crate::pipeline::apply_geometry(&lin, &edits);
     drop(lin);
@@ -258,7 +259,7 @@ pub fn export_one(item: &Item, seq: usize, s: &Settings) -> anyhow::Result<Vec<P
 /// Export in the background, two photos at a time (a 24 MP photo needs ~300 MB while developing).
 pub fn spawn(items: Vec<Item>, s: Settings, progress: Arc<Mutex<Progress>>, cancel: Arc<AtomicBool>, repaint: impl Fn() + Send + Sync + 'static) {
     {
-        let mut p = progress.lock().unwrap();
+        let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
         *p = Progress { total: items.len(), ..Default::default() };
     }
     std::thread::spawn(move || {
@@ -274,7 +275,7 @@ pub fn spawn(items: Vec<Item>, s: Settings, progress: Arc<Mutex<Progress>>, canc
                         return;
                     }
                     let r = export_one(item, i + 1, s);
-                    let mut p = progress.lock().unwrap();
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                     p.done += 1;
                     match r {
                         Ok(paths) => p.written.extend(paths),
@@ -285,7 +286,7 @@ pub fn spawn(items: Vec<Item>, s: Settings, progress: Arc<Mutex<Progress>>, canc
                 });
             }
         });
-        progress.lock().unwrap().finished = true;
+        progress.lock().unwrap_or_else(|e| e.into_inner()).finished = true;
         repaint();
     });
 }

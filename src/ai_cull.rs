@@ -57,6 +57,9 @@ pub struct AiSettings {
     pub taste: String,
     pub image_edge: u32,
     pub parallel: usize,
+    /// Bumped when defaults change, so old settings files get the faster ones.
+    #[serde(default)]
+    pub rev: u32,
 }
 
 fn default_jev_model() -> String {
@@ -94,8 +97,9 @@ impl Default for AiSettings {
             openrouter_key: String::new(),
             jev_or_model: default_jev_or_model(),
             taste: String::new(),
-            image_edge: 1024,
-            parallel: 2,
+            image_edge: 768,
+            parallel: 6,
+            rev: 1,
         }
     }
 }
@@ -107,6 +111,17 @@ fn settings_path() -> PathBuf {
 impl AiSettings {
     pub fn load() -> AiSettings {
         let mut s: AiSettings = std::fs::read_to_string(settings_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if s.rev < 1 {
+            // 0.4.0 and earlier sent 2 requests at a time with 1024 px photos: slow. Models judge
+            // just as well at 768 px (one image tile for Gemini), and providers take 6 at once.
+            if s.parallel <= 2 {
+                s.parallel = 6;
+            }
+            if s.image_edge == 1024 {
+                s.image_edge = 768;
+            }
+            s.rev = 1;
+        }
         if s.gemini_key.is_empty()
             && let Ok(k) = std::env::var("GEMINI_API_KEY").or_else(|_| std::env::var("GOOGLE_API_KEY"))
         {
@@ -460,6 +475,20 @@ pub fn judge(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Ve
     Ok(parse_verdicts(&v, images.len(), s.model()))
 }
 
+/// The lowest thinking setting a Gemini model accepts, if it thinks by default.
+fn gemini_fast_thinking(model: &str) -> Option<Value> {
+    let m = model.to_lowercase();
+    if m.starts_with("gemini-2.5-flash") {
+        Some(json!({"thinkingBudget": 0}))
+    } else if m.starts_with("gemini-2.5-pro") {
+        Some(json!({"thinkingBudget": 128}))
+    } else if m.starts_with("gemini-") && !m.starts_with("gemini-1") && !m.starts_with("gemini-2") {
+        Some(json!({"thinkingLevel": "low"}))
+    } else {
+        None
+    }
+}
+
 /// Send a prompt and photos to Gemini or an OpenAI-compatible model and return its text answer
 /// (asked for as JSON).
 fn ask_vision(s: &AiSettings, text: &str, images: &[&[u8]], label_photos: bool) -> anyhow::Result<String> {
@@ -473,12 +502,25 @@ fn ask_vision(s: &AiSettings, text: &str, images: &[&[u8]], label_photos: bool) 
                 }
                 parts.push(json!({"inline_data": {"mime_type": "image/jpeg", "data": b64.encode(img)}}));
             }
-            let body = json!({
+            let model = s.gemini_model.trim().trim_start_matches("models/");
+            let mut body = json!({
                 "contents": [{"role": "user", "parts": parts}],
                 "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2}
             });
-            let url = format!("{GEMINI}/models/{}:generateContent", s.gemini_model.trim().trim_start_matches("models/"));
-            let v = post(&url, &[("x-goog-api-key", s.gemini_key.trim().to_string())], &body)?;
+            // judging a photo needs no long reasoning; thinking makes each answer several times slower
+            let thinking = gemini_fast_thinking(model);
+            if let Some(t) = &thinking {
+                body["generationConfig"]["thinkingConfig"] = t.clone();
+            }
+            let url = format!("{GEMINI}/models/{model}:generateContent");
+            let headers = [("x-goog-api-key", s.gemini_key.trim().to_string())];
+            let v = match post(&url, &headers, &body) {
+                Err(e) if thinking.is_some() && format!("{e:#}").to_lowercase().contains("think") => {
+                    body["generationConfig"].as_object_mut().map(|g| g.remove("thinkingConfig"));
+                    post(&url, &headers, &body)?
+                }
+                r => r?,
+            };
             v.pointer("/candidates/0/content/parts")
                 .and_then(|p| p.as_array())
                 .map(|parts| parts.iter().filter_map(|p| p["text"].as_str()).collect::<String>())
@@ -794,8 +836,8 @@ pub fn jev_verdict(answers: &Value, model: &str) -> Option<Verdict> {
 /// level (score). For a burst, one more request asks which frame is best; only that one stays a pick.
 fn judge_jev(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Verdict>>> {
     let taste = jev_taste(&s.taste);
-    let mut out = Vec::with_capacity(images.len());
-    for img in images {
+    // one request per photo, all at once (a burst used to be sent one photo after another)
+    let ask_one = |img: &Vec<u8>| -> anyhow::Result<Option<Verdict>> {
         let questions = json!({
             "verdict": {
                 "type": "choice",
@@ -813,8 +855,12 @@ fn judge_jev(s: &AiSettings, images: &[Vec<u8>]) -> anyhow::Result<Vec<Option<Ve
             }
         });
         let (answers, used) = jev_ask(s, &[Part::Jpeg(img)], questions)?;
-        out.push(jev_verdict(&answers, &used));
-    }
+        Ok(jev_verdict(&answers, &used))
+    };
+    let mut out: Vec<Option<Verdict>> = std::thread::scope(|sc| {
+        let hs: Vec<_> = images.iter().map(|img| sc.spawn(|| ask_one(img))).collect();
+        hs.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow::anyhow!("internal error")))).collect::<anyhow::Result<Vec<_>>>()
+    })?;
     if images.len() > 1 {
         let mut parts = Vec::new();
         let mut criteria = serde_json::Map::new();
@@ -900,12 +946,10 @@ pub fn jev_edit_directions(s: &AiSettings, jpeg: &[u8]) -> anyhow::Result<Vec<(c
 }
 
 pub fn store(primary: &Path, v: &Verdict) -> anyhow::Result<()> {
-    let mut sc = crate::sidecar::Sidecar::load(primary)?;
-    sc.doc.insert(
-        "ai_cull".into(),
-        json!({"score": v.score, "verdict": v.verdict, "reason": v.reason, "model": v.model, "time": chrono::Local::now().to_rfc3339()}),
-    );
-    sc.save(primary)?;
+    let val = json!({"score": v.score, "verdict": v.verdict, "reason": v.reason, "model": v.model, "time": chrono::Local::now().to_rfc3339()});
+    crate::sidecar::queue(primary, move |sc| {
+        sc.doc.insert("ai_cull".into(), val);
+    });
     Ok(())
 }
 
@@ -934,11 +978,11 @@ pub struct Progress {
 /// Judge `groups` (bursts of items) in the background.
 pub fn spawn(groups: Vec<Vec<Item>>, s: AiSettings, progress: Arc<Mutex<Progress>>, cancel: Arc<AtomicBool>, repaint: impl Fn() + Send + Sync + 'static) {
     {
-        let mut p = progress.lock().unwrap();
+        let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
         *p = Progress { total: groups.iter().map(Vec::len).sum(), ..Default::default() };
     }
     std::thread::spawn(move || {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(s.parallel.clamp(1, 8)).build().expect("ai pool");
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(s.parallel.clamp(1, 12)).build().expect("ai pool");
         pool.scope(|scope| {
             for group in &groups {
                 let (progress, cancel, s, repaint) = (progress.clone(), cancel.clone(), &s, &repaint);
@@ -946,11 +990,12 @@ pub fn spawn(groups: Vec<Vec<Item>>, s: AiSettings, progress: Arc<Mutex<Progress
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    let res = (|| -> anyhow::Result<Vec<Option<Verdict>>> {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<Vec<Option<Verdict>>> {
                         let imgs = group.iter().map(|it| upload_jpeg(&it.preview_src, s.image_edge)).collect::<anyhow::Result<Vec<_>>>()?;
                         judge(s, &imgs)
-                    })();
-                    let mut p = progress.lock().unwrap();
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
+                    let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                     p.done += group.len();
                     match res {
                         Ok(vs) => {
@@ -978,7 +1023,7 @@ pub fn spawn(groups: Vec<Vec<Item>>, s: AiSettings, progress: Arc<Mutex<Progress
                 });
             }
         });
-        progress.lock().unwrap().finished = true;
+        progress.lock().unwrap_or_else(|e| e.into_inner()).finished = true;
         repaint();
     });
 }

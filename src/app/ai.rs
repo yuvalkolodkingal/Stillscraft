@@ -124,7 +124,7 @@ impl StillscraftApp {
             return;
         }
         let (new, finished, errors, stopped) = {
-            let p = self.ai.progress.lock().unwrap();
+            let p = self.ai.progress.lock().unwrap_or_else(|e| e.into_inner());
             (p.results[self.ai.stored.min(p.results.len())..].to_vec(), p.finished, p.errors.len(), p.stopped.is_some())
         };
         self.ai.stored += new.len();
@@ -210,7 +210,7 @@ impl StillscraftApp {
         ui.checkbox(&mut self.ai.skip_done, "Skip photos already judged");
         if self.ai.running {
             let (done, total) = {
-                let p = self.ai.progress.lock().unwrap();
+                let p = self.ai.progress.lock().unwrap_or_else(|e| e.into_inner());
                 (p.done, p.total)
             };
             ui.add(egui::ProgressBar::new(if total > 0 { done as f32 / total as f32 } else { 0.0 }).text(format!("{done} / {total}")));
@@ -232,7 +232,7 @@ impl StillscraftApp {
             }
         }
         let (errs, stopped) = {
-            let p = self.ai.progress.lock().unwrap();
+            let p = self.ai.progress.lock().unwrap_or_else(|e| e.into_inner());
             (p.errors.clone(), p.stopped.clone())
         };
         if let Some(m) = stopped {
@@ -331,32 +331,32 @@ impl StillscraftApp {
             ui.horizontal(|ui| {
                 if ui.add_enabled(!ai.listing, egui::Button::new("List models for this key")).clicked() {
                     ai.listing = true;
-                    *ai.models.lock().unwrap() = None;
+                    *ai.models.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let (s2, slot, ctx2) = (s.clone(), ai.models.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
                         let r = ai_cull::list_models(&s2).map_err(|e| format!("{e:#}"));
-                        *slot.lock().unwrap() = Some(r);
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                         ctx2.request_repaint();
                     });
                 }
-                if ai.listing && ai.models.lock().unwrap().is_none() {
+                if ai.listing && ai.models.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                     ui.spinner();
                 }
                 if ui.add_enabled(!ai.testing, egui::Button::new("Test connection")).on_hover_text("Sends one tiny request with no photos").clicked() {
                     ai.testing = true;
-                    *ai.test.lock().unwrap() = None;
+                    *ai.test.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let (s2, slot, ctx2) = (s.clone(), ai.test.clone(), ui.ctx().clone());
                     std::thread::spawn(move || {
                         let r = ai_cull::test_connection(&s2).map_err(|e| format!("{e:#}"));
-                        *slot.lock().unwrap() = Some(r);
+                        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                         ctx2.request_repaint();
                     });
                 }
-                if ai.testing && ai.test.lock().unwrap().is_none() {
+                if ai.testing && ai.test.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                     ui.spinner();
                 }
             });
-            if let Some(r) = ai.test.lock().unwrap().clone() {
+            if let Some(r) = ai.test.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 ai.testing = false;
                 match r {
                     Ok(m) => ui.label(RichText::new(format!("Works: {m} answered.")).color(Color32::from_rgb(120, 220, 120))),
@@ -367,7 +367,7 @@ impl StillscraftApp {
                 ui.label(RichText::new("Jev is a decision model, not a chat model, so it will be sent through OpenRouter's Decisions API.").weak().small());
             }
             ui.label(RichText::new("The AI chosen here is also used by Auto with AI in Develop and Process folder.").weak().small());
-            let models = ai.models.lock().unwrap().clone();
+            let models = ai.models.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(r) = models {
                 ai.listing = false;
                 match r {
@@ -408,7 +408,7 @@ impl StillscraftApp {
             });
             ui.horizontal(|ui| {
                 ui.label("Requests at once");
-                ui.add(egui::Slider::new(&mut s.parallel, 1..=8));
+                ui.add(egui::Slider::new(&mut s.parallel, 1..=12));
             });
             ui.separator();
             ui.label(

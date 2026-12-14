@@ -191,6 +191,42 @@ pub fn decode_raw_linear(path: &Path) -> anyhow::Result<RgbF> {
     Ok(img.oriented(orient))
 }
 
+/// How many full-size decodes may run at once: about one per 3 GB of RAM, between 1 and 4.
+pub fn decode_slots() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let mem_gb = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| m.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
+            .map(|kb| kb / 1_048_576)
+            .unwrap_or(8);
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        ((mem_gb / 3) as usize).clamp(1, 4).min(cores.saturating_sub(1).max(1))
+    })
+}
+
+pub struct DecodeSlot;
+
+static SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// Wait for a free full-size decode slot (held until dropped), so batch work never exhausts memory.
+pub fn decode_slot() -> DecodeSlot {
+    let mut n = SLOTS.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *n >= decode_slots() {
+        n = SLOTS.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+    *n += 1;
+    DecodeSlot
+}
+
+impl Drop for DecodeSlot {
+    fn drop(&mut self) {
+        let mut n = SLOTS.0.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        SLOTS.1.notify_one();
+    }
+}
+
 /// Full decode for editing: scene-linear RGB, plus whether it came from sensor data.
 pub fn load_linear(path: &Path) -> anyhow::Result<(RgbF, bool)> {
     match kind_of(path).ok_or_else(|| anyhow!("not a supported image"))? {

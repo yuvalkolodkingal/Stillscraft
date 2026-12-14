@@ -285,11 +285,12 @@ impl Develop {
     }
 
     fn save(&self) -> anyhow::Result<()> {
-        let mut sc = crate::sidecar::Sidecar::load(&self.primary)?;
         // merge with what is on disk now, so changes made elsewhere to other ops are kept
-        let stack = self.edits.to_stack(&sc.stack());
-        sc.set_stack(stack);
-        sc.save(&self.primary)?;
+        let edits = &self.edits;
+        crate::sidecar::update(&self.primary, |sc| {
+            let stack = edits.to_stack(&sc.stack());
+            sc.set_stack(stack);
+        })?;
         Ok(())
     }
 

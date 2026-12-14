@@ -91,7 +91,7 @@ impl StillscraftApp {
                     ui.label(format!("Building previews ({pending})"));
                 }
                 if self.export.running {
-                    let p = self.export.progress.lock().unwrap();
+                    let p = self.export.progress.lock().unwrap_or_else(|e| e.into_inner());
                     ui.label(format!("Exporting {}/{}", p.done, p.total));
                 }
             });
@@ -900,7 +900,7 @@ impl StillscraftApp {
             ui.checkbox(&mut ex.settings.metadata, "Include camera and exposure metadata (EXIF)");
             ui.separator();
             let (done, total, finished, errors, last) = {
-                let p = ex.progress.lock().unwrap();
+                let p = ex.progress.lock().unwrap_or_else(|e| e.into_inner());
                 (p.done, p.total, p.finished, p.errors.clone(), p.written.last().cloned())
             };
             if ex.running {
