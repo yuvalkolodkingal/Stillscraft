@@ -243,6 +243,8 @@ pub struct Develop {
     auto_note: Option<String>,
     /// AI settings from the app (for Auto with Jev)
     pub ai_settings: Option<crate::ai_cull::AiSettings>,
+    /// the active profile's editing layer, its strength and name (for Auto in my style)
+    pub style: Option<(std::sync::Arc<crate::profiles::EditHead>, f32, String)>,
     hsl_tab: usize,
     presets: Vec<crate::presets::Preset>,
     preset_name: String,
@@ -316,6 +318,7 @@ impl Develop {
             auto_rx: None,
             auto_note: None,
             ai_settings: None,
+            style: None,
             hsl_tab: 0,
             presets: crate::presets::all(),
             preset_name: String::new(),
@@ -559,6 +562,26 @@ impl Develop {
         }
     }
 
+    /// Auto (Stillscraft model): guesser, your style and the rater, in the background.
+    fn start_model_auto(&mut self, ctx: &egui::Context) {
+        let Some(small) = self.small.clone() else { return };
+        let (tx, rx) = unbounded();
+        self.auto_rx = Some(rx);
+        self.auto_note = None;
+        self.status = Some("Auto editing in your style…".into());
+        let base = self.edits.clone();
+        let is_raw = self.is_raw;
+        let preview = self.preview.clone();
+        let style = self.style.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let st = style.as_ref().map(|(h, s, n)| (h.as_ref(), *s, n.as_str()));
+            let r = crate::editmodel::auto_edit(&small, is_raw, &base, &preview, st, true).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+    }
+
     /// Run auto edit in the background; `with_jev` asks Jev which way to move each setting.
     fn start_auto(&mut self, ctx: &egui::Context, with_jev: bool) {
         let Some(small) = self.small.clone() else { return };
@@ -774,6 +797,17 @@ impl Develop {
             {
                 let ctx = ui.ctx().clone();
                 self.start_auto(&ctx, true);
+            }
+            let can = self.style.is_some() || crate::editmodel::guesser().is_some();
+            let who = self.style.as_ref().map(|s| format!("“{}”", s.2)).unwrap_or_else(|| "the expert model".into());
+            if ui
+                .add_enabled(!busy && can, egui::Button::new("My style"))
+                .on_hover_text(format!("Stillscraft's own model: a first guess, pulled towards {who}, then small variations are rendered and the best-looking one is kept"))
+                .on_disabled_hover_text("Train a profile in My style (library panel) first")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.start_model_auto(&ctx);
             }
         });
         if let Some(n) = &self.auto_note {

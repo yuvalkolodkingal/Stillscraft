@@ -41,6 +41,8 @@ pub struct Entry {
     pub people: Vec<usize>,
     /// Keywords (shared with photo-studio's `tags`).
     pub keywords: Vec<String>,
+    /// Fingerprint for the personal models, when a model is installed.
+    pub fp: Option<std::sync::Arc<crate::brain::Fp>>,
 }
 
 impl Entry {
@@ -156,6 +158,7 @@ pub fn build_entries(files: Vec<PathBuf>, first_id: usize) -> Vec<Entry> {
                 assess: None,
                 people: Vec::new(),
                 keywords: sc.tags(),
+                fp: None,
             });
         };
         if raws.len() == 1 && jpgs.len() == 1 {
@@ -315,6 +318,8 @@ pub struct Library {
     next_id: usize,
     /// What was learned from your own picks and rejects.
     pub style: crate::cull::Style,
+    /// Your personal culling layer and how strongly it counts (0..1), when a profile is active.
+    pub cull_layer: Option<(std::sync::Arc<crate::profiles::CullHead>, f32)>,
     pub people: Vec<crate::people::Person>,
     pub people_db: crate::people::PeopleDb,
 }
@@ -406,7 +411,19 @@ impl Library {
     pub fn regroup(&mut self) {
         let times: Vec<Option<i64>> = self.entries.iter().map(|e| e.meta.as_ref().and_then(|m| m.time_ms)).collect();
         let metrics: Vec<Option<Metrics>> = self.entries.iter().map(|e| e.metrics.clone()).collect();
-        let assess = crate::cull::assess(&metrics, &times, &self.style);
+        let assess = match &self.cull_layer {
+            // your personal layer where the photo has a fingerprint; the hand-made score elsewhere
+            Some((head, strength)) => {
+                let fps: Vec<Option<std::sync::Arc<crate::brain::Fp>>> = self.entries.iter().map(|e| e.fp.clone()).collect();
+                let s = *strength;
+                crate::cull::assess_with(&metrics, &times, &|i, m, rel, typical, formula| {
+                    let fp = fps[i].as_ref()?;
+                    let p = head.predict(&crate::profiles::cull_input(&fp.v, &crate::cull::features(m, rel, typical)));
+                    Some((1.0 - s) * formula + s * 100.0 * p)
+                })
+            }
+            None => crate::cull::assess(&metrics, &times, &self.style),
+        };
         let fallback = crate::cull::bursts(&times, 1000);
         for ((e, a), g) in self.entries.iter_mut().zip(assess).zip(fallback) {
             e.burst = a.as_ref().map(|a| a.group).unwrap_or(1_000_000 + g);

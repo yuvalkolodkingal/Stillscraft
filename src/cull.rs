@@ -230,7 +230,7 @@ fn main_face(m: &Metrics) -> Option<&crate::faces::Face> {
 }
 
 /// What focus is judged on: the main face when there is one, otherwise the sharpest area.
-fn focus(m: &Metrics) -> f32 {
+pub fn focus(m: &Metrics) -> f32 {
     match main_face(m) {
         Some(f) => f.sharp.max(m.sharp_peak * 0.5),
         None => m.sharp_peak,
@@ -342,13 +342,39 @@ pub fn similar_groups(times: &[Option<i64>], hashes: &[Option<u64>], gap_ms: i64
     out
 }
 
+/// The hand-made keeper score (0..100) from focus, exposure, eyes and faces.
+pub fn formula_score(m: &Metrics, rel: f32, typical: f32) -> f32 {
+    let f = focus(m);
+    let face = main_face(m);
+    let fq = (f / (typical.max(1e-3) * 1.2)).min(1.0) * 0.5 + rel.min(1.0) * 0.5;
+    let eq = exposure_quality(m);
+    let eyes = face.and_then(|f| f.eyes_open).unwrap_or(1.0);
+    let people = face.map(|f| 0.6 + 0.4 * (f.sharp / typical.max(1e-3)).min(1.0)).unwrap_or(0.7);
+    100.0 * (0.45 * fq + 0.2 * eq + 0.2 * eyes + 0.15 * people)
+}
+
+/// Median focus of a set of photos (what "typical sharpness" means for this folder).
+pub fn typical_focus<'a>(ms: impl Iterator<Item = &'a Metrics>) -> f32 {
+    let mut foc: Vec<f32> = ms.map(focus).collect();
+    foc.sort_by(|a, b| a.total_cmp(b));
+    if foc.is_empty() { 0.0 } else { foc[foc.len() / 2] }
+}
+
 /// Assess every photo (display order). `style` blends in what was learned from your own picks.
 pub fn assess(metrics: &[Option<Metrics>], times: &[Option<i64>], style: &Style) -> Vec<Option<Assessment>> {
+    assess_with(metrics, times, &|_, m, rel, typical, formula| style.predict(&features(m, rel, typical)).map(|p| 0.5 * formula + 50.0 * p))
+}
+
+/// Like [`assess`], with `score(i, metrics, rel_focus, typical, formula)` giving the keeper score
+/// when a learned model has one for photo `i` (the hard rules and their reasons stay as they are).
+pub fn assess_with(
+    metrics: &[Option<Metrics>],
+    times: &[Option<i64>],
+    score: &dyn Fn(usize, &Metrics, f32, f32, f32) -> Option<f32>,
+) -> Vec<Option<Assessment>> {
     let hashes: Vec<Option<u64>> = metrics.iter().map(|m| m.as_ref().map(|m| m.dhash).filter(|h| *h != 0)).collect();
     let groups = similar_groups(times, &hashes, 1500);
-    let mut foc: Vec<f32> = metrics.iter().flatten().map(focus).collect();
-    foc.sort_by(|a, b| a.total_cmp(b));
-    let typical = if foc.is_empty() { 0.0 } else { foc[foc.len() / 2] };
+    let typical = typical_focus(metrics.iter().flatten());
     let mut best_focus: HashMap<usize, f32> = HashMap::new();
     let mut size: HashMap<usize, usize> = HashMap::new();
     for (m, g) in metrics.iter().zip(&groups) {
@@ -361,7 +387,8 @@ pub fn assess(metrics: &[Option<Metrics>], times: &[Option<i64>], style: &Style)
     let mut out: Vec<Option<Assessment>> = metrics
         .iter()
         .zip(&groups)
-        .map(|(m, g)| {
+        .enumerate()
+        .map(|(i, (m, g))| {
             let m = m.as_ref()?;
             let f = focus(m);
             let best = best_focus.get(g).copied().unwrap_or(0.0);
@@ -389,14 +416,8 @@ pub fn assess(metrics: &[Option<Metrics>], times: &[Option<i64>], style: &Style)
                 a.bad_exposure = true;
                 a.reasons.push("almost entirely black".into());
             }
-            let fq = (f / (typical.max(1e-3) * 1.2)).min(1.0) * 0.5 + rel.min(1.0) * 0.5;
-            let eq = exposure_quality(m);
-            let eyes = face.and_then(|f| f.eyes_open).unwrap_or(1.0);
-            let people = face.map(|f| 0.6 + 0.4 * (f.sharp / typical.max(1e-3)).min(1.0)).unwrap_or(0.7);
-            let mut s = 100.0 * (0.45 * fq + 0.2 * eq + 0.2 * eyes + 0.15 * people);
-            if let Some(p) = style.predict(&features(m, rel, typical)) {
-                s = 0.5 * s + 50.0 * p;
-            }
+            let formula = formula_score(m, rel, typical);
+            let s = score(i, m, rel, typical, formula).unwrap_or(formula);
             a.score = s.round().clamp(0.0, 100.0) as u8;
             Some(a)
         })

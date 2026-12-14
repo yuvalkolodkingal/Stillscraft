@@ -302,6 +302,8 @@ impl StillscraftApp {
         });
         ui.label(RichText::new("Ctrl+Z undoes a cull.").weak().small());
         ui.separator();
+        self.brain_panel(ui);
+        ui.separator();
         self.presets_ui(ui);
         self.ai_panel(ui);
         ui.separator();
@@ -907,6 +909,13 @@ impl StillscraftApp {
         }
         let d = self.develop.as_mut().unwrap();
         d.ai_settings = Some(self.ai.settings.clone());
+        if d.style.as_ref().map(|s| (s.1, s.2.as_str())) != self.brain.active_profile().map(|p| (p.strength, p.name.as_str())) {
+            d.style = self
+                .brain
+                .active_profile()
+                .filter(|p| Some(&p.base_model) == self.brain.model_version.as_ref())
+                .and_then(|p| Some((std::sync::Arc::new(p.edit.clone()?), p.strength, p.name.clone())));
+        }
         let saved = d.ui(ui);
         if let Some(edited) = saved {
             // Use the preview already on screen for the thumbnail instead of decoding the RAW again

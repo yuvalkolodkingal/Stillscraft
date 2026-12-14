@@ -18,6 +18,7 @@ use crate::sidecar::{Flag, Label};
 use crate::view::{Zoom, paint_image};
 
 mod ai;
+mod brain_ui;
 mod panels;
 mod manage_ui;
 mod process_ui;
@@ -45,6 +46,8 @@ struct Persist {
     no_xmp: bool,
     #[serde(default)]
     newest_first: bool,
+    #[serde(default)]
+    brain: brain_ui::BrainPersist,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -125,6 +128,7 @@ pub struct StillscraftApp {
     /// `STILLSCRAFT_VIEW=loupe|compare|develop` opens that view once photos are loaded.
     start_view: Option<View>,
     ai: ai::AiUi,
+    brain: brain_ui::BrainUi,
     cull: CullUi,
     /// photos whose thumbnails show a person's face in the People list
     people_covers: HashSet<usize>,
@@ -255,6 +259,7 @@ impl StillscraftApp {
                 _ => None,
             },
             ai: ai::AiUi::default(),
+            brain: brain_ui::BrainUi { persist: persist.brain.clone(), ..Default::default() },
             cull: CullUi { selectivity: 0.5, use_target: false, target: 50 },
             people_covers: HashSet::new(),
             renaming: None,
@@ -270,6 +275,7 @@ impl StillscraftApp {
         crate::library::WRITE_XMP.store(!persist.no_xmp, std::sync::atomic::Ordering::Relaxed);
         app.lib.style = crate::cull::Style::load();
         app.lib.people_db = crate::people::PeopleDb::load();
+        app.start_brain();
         // folders from the last session, plus any given on the command line
         let mut folders = persist.folders;
         for a in std::env::args().skip(1) {
@@ -385,6 +391,7 @@ impl StillscraftApp {
                         }
                     }
                 }
+                Done::Fingerprint { id, fp, model } => self.on_fingerprint(id, fp, model),
                 Done::Loupe { id, img, full_size, full } => {
                     budget -= 4;
                     let tex = ctx.load_texture(format!("l{id}{}", if full { "f" } else { "" }), to_color_image(&img), tex_options());
@@ -432,6 +439,7 @@ impl StillscraftApp {
         } else if self.regroup_pending {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        self.poll_brain();
         for err in crate::sidecar::take_errors().into_iter().take(1) {
             self.toast(format!("Could not save: {err}"));
         }
@@ -965,6 +973,7 @@ impl eframe::App for StillscraftApp {
                 metadata: s.metadata,
             }),
             newest_first: self.sort == SortBy::Newest,
+            brain: self.brain.persist.clone(),
             no_xmp: !crate::library::WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed),
         };
         eframe::set_value(storage, eframe::APP_KEY, &p);

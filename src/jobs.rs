@@ -23,6 +23,8 @@ pub enum JobKind {
     Full,
     Thumb,
     Meta,
+    /// the photo's fingerprint for the personal models (needs an installed model)
+    Fingerprint,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +41,7 @@ pub enum Done {
     Thumb { id: usize, img: image::RgbImage, metrics: Option<Metrics> },
     Loupe { id: usize, img: image::RgbImage, full_size: (u32, u32), full: bool },
     Meta { id: usize, meta: Meta },
+    Fingerprint { id: usize, fp: std::sync::Arc<crate::brain::Fp>, model: String },
     Failed { id: usize, kind: JobKind, error: String },
 }
 
@@ -139,6 +142,11 @@ fn run(job: &Job) -> Done {
             let full = job.kind == JobKind::Full;
             let pv = crate::formats::load_preview(&job.preview_src, if full { 0 } else { job.max_edge }, true)?;
             Ok(Done::Loupe { id, img: pv.img, full_size: pv.full_size, full })
+        }
+        JobKind::Fingerprint => {
+            let l = crate::brain::active().ok_or_else(|| anyhow::anyhow!("no fingerprint model"))?;
+            let fp = crate::brain::fingerprint_file(&l, &job.preview_src, false)?;
+            Ok(Done::Fingerprint { id, fp: std::sync::Arc::new(fp), model: l.manifest.version.clone() })
         }
         JobKind::Meta => {
             let mut m = crate::meta::read(&job.preview_src);
