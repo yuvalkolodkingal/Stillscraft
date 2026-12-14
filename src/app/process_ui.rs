@@ -663,7 +663,7 @@ impl StillscraftApp {
     }
 
     /// Point a photo at its files' new places after a move.
-    fn relocate(&mut self, id: usize, moves: &[process::Move]) {
+    pub(super) fn relocate(&mut self, id: usize, moves: &[process::Move]) {
         let mut col_changed = false;
         for m in moves {
             col_changed |= crate::collections::relocate(&mut self.collections, &m.from, &m.to);
@@ -677,6 +677,9 @@ impl StillscraftApp {
                     e.primary = m.to.clone();
                     if let Some(p) = m.to.parent() {
                         e.folder = p.to_path_buf();
+                    }
+                    if let Some(n) = m.to.file_name() {
+                        e.name = n.to_string_lossy().into_owned();
                     }
                 }
                 if e.companion.as_ref() == Some(&m.from) {

@@ -362,6 +362,12 @@ impl Library {
         n
     }
 
+    /// Forget photos (after they were moved to the trash).
+    pub fn remove_ids(&mut self, ids: &std::collections::HashSet<usize>) {
+        self.entries.retain(|e| !ids.contains(&e.id));
+        self.reindex();
+    }
+
     pub fn remove_folder(&mut self, folder: &Path) {
         self.folders.retain(|f| f != folder);
         self.entries.retain(|e| !e.primary.starts_with(folder));

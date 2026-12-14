@@ -19,6 +19,7 @@ use crate::view::{Zoom, paint_image};
 
 mod ai;
 mod panels;
+mod manage_ui;
 mod process_ui;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +131,12 @@ pub struct StillscraftApp {
     collections: Vec<crate::collections::Collection>,
     active_collection: Option<usize>,
     new_collection: String,
+    manage: manage_ui::ManageUi,
+    ctx: egui::Context,
+    /// folders created in the app that hold no photos yet (shown in the folder tree)
+    extra_folders: BTreeSet<PathBuf>,
+    /// expanded folders in the folder tree
+    open_folders: HashSet<PathBuf>,
 }
 
 struct CullUi {
@@ -209,6 +216,10 @@ impl StillscraftApp {
             scanning: 0,
             meta_pending: 0,
             last_sort: Instant::now(),
+            manage: Default::default(),
+            ctx: cc.egui_ctx.clone(),
+            extra_folders: BTreeSet::new(),
+            open_folders: HashSet::new(),
             regroup_pending: false,
             last_regroup: Instant::now(),
             regroup_cost: Duration::ZERO,
@@ -634,7 +645,7 @@ impl StillscraftApp {
     // ------------------------------------------------------------------ keyboard
 
     fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() || self.manage_modal() {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -695,7 +706,11 @@ impl StillscraftApp {
                 Key::Num9 => self.apply(None, None, Some(Label::Blue), advance),
                 Key::P if !m.command => self.apply(None, Some(Flag::Pick), None, advance),
                 Key::X if !m.command => self.apply(None, Some(Flag::Reject), None, advance),
-                Key::Delete | Key::Backspace => self.apply(None, Some(Flag::Reject), None, advance),
+                Key::Backspace => self.apply(None, Some(Flag::Reject), None, advance),
+                Key::Delete => {
+                    let ids = self.current_targets();
+                    self.ask_trash(ids);
+                }
                 Key::U if !m.command => self.apply(None, Some(Flag::None), None, advance),
                 Key::Backtick => {
                     let cur = self.cursor.and_then(|c| self.lib.get(c)).map(|e| e.flag).unwrap_or_default();
@@ -869,6 +884,7 @@ impl eframe::App for StillscraftApp {
         self.poll(&ctx);
         self.poll_ai();
         self.poll_process();
+        self.poll_manage();
         self.keys(&ctx);
         self.handle_drops(&ctx);
 
@@ -899,6 +915,7 @@ impl eframe::App for StillscraftApp {
         self.help_window(&ctx);
         self.ai_settings_window(&ctx);
         self.process_window(&ctx);
+        self.manage_windows(&ctx);
         self.prefetch();
         if let Some((t, at)) = &self.toast {
             if at.elapsed() < Duration::from_millis(1600) {

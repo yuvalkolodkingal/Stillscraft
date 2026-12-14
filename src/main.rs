@@ -14,6 +14,7 @@ mod imgbuf;
 mod jobs;
 mod library;
 mod looks;
+mod manage;
 mod masks;
 mod meta;
 mod ml;

@@ -28,6 +28,11 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 - Auto cull, AI content tags, categorize (People, Portrait, Group, Landscape, Nature, Sunset, Night, Astro, Indoor, Monochrome, Close-up), auto edit every photo (no AI, or with Jev), and sort the files into `Year/Year-Month-Day` folders.
 - Sorting into folders moves each photo with its sidecars, and can be undone, even after a restart.
 
+**Photo management**
+- Right-click a photo to rename it, move or copy it to another folder, show it in your file manager, or move it to the Trash. `Delete` moves the selection to the Trash after asking; *Delete N rejected* clears out a culled shoot.
+- A photo always travels with its RAW+JPEG partner, sidecars and XMP, and nothing is ever overwritten. Deleted photos go to the system Trash, so they can be restored.
+- Folder tree with subfolders; right-click a folder to open it, create a folder inside it, or move the selected photos into it.
+
 **Opens almost anything**
 - RAW from all major cameras via [rawler](https://github.com/dnglab/dnglab) (Canon CR3/CR2, Nikon, Sony, Fuji, Olympus, Panasonic, Pentax, DNG, …).
 - HEIF / HEIC, JPEG, PNG, TIFF (8/16-bit), WebP, AVIF, GIF, BMP, OpenEXR.
@@ -54,7 +59,8 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 | `←` `→` (`↑` `↓` in grid) | Previous / next photo |
 | `0`–`5` | Star rating |
 | `P` / `X` / `U` | Pick / reject / unflag |
-| `Delete` | Reject (files are never deleted) |
+| `Backspace` | Reject |
+| `Delete` | Move to Trash (asks first) |
 | `` ` `` | Cycle flag |
 | `6` `7` `8` `9` | Red / yellow / green / blue label |
 | `Shift` + any of the above | Apply and go to the next photo |

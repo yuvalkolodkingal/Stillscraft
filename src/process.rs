@@ -244,7 +244,7 @@ pub struct Move {
 }
 
 /// Every file that belongs with a photo: the photo, its companion, their sidecars and XMP files.
-fn bundle(e: &Entry) -> Vec<PathBuf> {
+pub fn bundle(e: &Entry) -> Vec<PathBuf> {
     let mut v = Vec::new();
     for f in e.files() {
         v.push(f.to_path_buf());

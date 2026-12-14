@@ -107,20 +107,93 @@ impl StillscraftApp {
             self.order_dirty = true;
         }
         let mut remove = None;
+        // photos per folder, for the tree (cheap: one pass over the library)
+        let mut direct: std::collections::BTreeMap<std::path::PathBuf, usize> = std::collections::BTreeMap::new();
+        for e in &self.lib.entries {
+            *direct.entry(e.folder.clone()).or_insert(0) += 1;
+        }
+        for d in &self.extra_folders {
+            direct.entry(d.clone()).or_insert(0);
+        }
+        let mut menu_for: Option<std::path::PathBuf> = None;
         for f in self.lib.folders.clone() {
-            let n = self.lib.entries.iter().filter(|e| e.primary.starts_with(&f)).count();
+            // every folder under this root that holds photos, plus the folders in between
+            let mut subs: std::collections::BTreeMap<std::path::PathBuf, usize> = std::collections::BTreeMap::new();
+            let mut n = 0;
+            for (d, c) in direct.range(f.clone()..) {
+                if !d.starts_with(&f) {
+                    break;
+                }
+                n += c;
+                let mut cur = d.as_path();
+                while cur != f.as_path() {
+                    *subs.entry(cur.to_path_buf()).or_insert(0) += c;
+                    match cur.parent() {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+            }
+            let open = self.open_folders.contains(&f);
             ui.horizontal(|ui| {
+                if !subs.is_empty() {
+                    if ui.small_button(if open { "-" } else { "+" }).on_hover_text("Show subfolders").clicked() {
+                        if open {
+                            self.open_folders.remove(&f);
+                        } else {
+                            self.open_folders.insert(f.clone());
+                        }
+                    }
+                }
                 let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| f.display().to_string());
                 let sel = self.filter.folder.as_ref() == Some(&f);
-                if ui.selectable_label(sel, format!("📁 {name} ({n})")).on_hover_text(f.display().to_string()).clicked() {
+                let r = ui.selectable_label(sel, format!("📁 {name} ({n})")).on_hover_text(format!("{}\nRight-click for folder actions", f.display()));
+                if r.clicked() {
                     self.filter.folder = Some(f.clone());
                     self.order_dirty = true;
                 }
+                r.context_menu(|ui| {
+                    menu_for = Some(f.clone());
+                    self.folder_menu(ui, &f);
+                });
                 if ui.small_button("x").on_hover_text("Remove from the library (files are not touched)").clicked() {
                     remove = Some(f.clone());
                 }
             });
+            if open {
+                for (d, c) in &subs {
+                    let depth = d.strip_prefix(&f).map(|r| r.components().count()).unwrap_or(1);
+                    // children of a closed parent are hidden
+                    if d.ancestors().skip(1).take_while(|a| *a != f.as_path()).any(|a| !self.open_folders.contains(a)) {
+                        continue;
+                    }
+                    let has_kids = subs.keys().any(|k| k.parent() == Some(d.as_path()));
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0 * depth as f32);
+                        if has_kids {
+                            let o = self.open_folders.contains(d);
+                            if ui.small_button(if o { "-" } else { "+" }).clicked() {
+                                if o {
+                                    self.open_folders.remove(d);
+                                } else {
+                                    self.open_folders.insert(d.clone());
+                                }
+                            }
+                        }
+                        let name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let sel = self.filter.folder.as_ref() == Some(d);
+                        let r = ui.selectable_label(sel, format!("{name} ({c})")).on_hover_text(d.display().to_string());
+                        if r.clicked() {
+                            self.filter.folder = Some(d.clone());
+                            self.order_dirty = true;
+                        }
+                        r.context_menu(|ui| self.folder_menu(ui, d));
+                    });
+                }
+            }
         }
+        let _ = menu_for;
+        self.trash_rejects_button(ui);
         if let Some(f) = remove {
             self.lib.remove_folder(&f);
             if self.filter.folder.as_ref() == Some(&f) {
@@ -431,6 +504,7 @@ impl StillscraftApp {
             return;
         }
         let resp = resp.on_hover_text(&e.name);
+        resp.context_menu(|ui| self.photo_menu(ui, id));
         if resp.double_clicked() {
             self.set_cursor(id, false);
             self.set_view(View::Loupe);
@@ -952,7 +1026,8 @@ impl StillscraftApp {
                     ("← → (↑ ↓ in grid)", "Previous / next photo"),
                     ("0 – 5", "Star rating"),
                     ("P / X / U", "Pick / reject / unflag"),
-                    ("Delete", "Reject (files are never deleted)"),
+                    ("Backspace", "Reject"),
+                    ("Delete", "Move to Trash (asks first; right-click a photo for move, copy, rename)"),
                     ("`", "Cycle flag"),
                     ("6 7 8 9", "Red / yellow / green / blue label"),
                     ("Shift + any of the above", "Apply and go to the next photo"),

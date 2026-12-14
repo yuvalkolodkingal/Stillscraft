@@ -1,10 +1,15 @@
-**Stability and speed**
-- **No more freezes on big folders.** Ratings, flags, smart cull, Process folder and AI cull results are saved in the background. Before, every save waited for the disk on the main window, so on large folders the app stopped responding and the desktop offered to force-quit it.
-- **Smooth while thumbnails load.** Bursts, duplicates and people are recalculated every second or two instead of on every frame, and adding a folder reads its sidecars in the background.
-- **Memory stays in check.** Process folder, exports and edited thumbnails decode only as many full-size RAW files at once as your RAM allows.
-- **Sort into date folders** no longer re-checks every file on every frame, and it waits for pending saves before it moves anything.
-- **Faster AI cull.** Sends 6 requests at a time instead of 2, uploads 768 px previews (one image tile for Gemini, which is faster and cheaper), turns off Gemini's slow "thinking" for culling, and Jev judges every frame of a burst at once. Your existing settings are upgraded automatically.
-- **Crash log.** If something still goes wrong, the details are written to `~/.cache/stillscraft/crash.log` (Windows: `%LOCALAPPDATA%\stillscraft\crash.log`). One bad photo no longer stops Process folder or AI cull.
+**New: photo management**
+- **Move to Trash**: press `Delete` (or right-click) to move the selected photos to the system Trash after a confirmation. *Delete N rejected* in the library panel clears out a culled shoot in one go. Photos can be restored from the Trash.
+- **Move and copy** photos to any folder, **rename** a photo, and **create folders**, all from the right-click menu.
+- **Folder tree**: subfolders (date folders too) are listed under each library folder. Right-click a folder to open it in your file manager, make a folder inside it, or move the selected photos into it.
+- A photo always moves, copies, renames or gets deleted together with its RAW+JPEG partner, `.ps.json` sidecars and `.xmp`, and nothing is ever overwritten. File work runs in the background, so the window stays responsive.
+- `Backspace` still rejects, like before.
+
+**Also in this release** (from 0.4.1)
+- No more freezes or "not responding" on big folders: saving happens in the background.
+- Smooth while thumbnails load, memory kept in check with full-size RAW files.
+- Faster AI cull (6 requests at a time, smaller uploads, no Gemini "thinking").
+- Crash log at `~/.cache/stillscraft/crash.log` (Windows: `%LOCALAPPDATA%\stillscraft\crash.log`).
 
 **Downloads**
 - Windows: `stillscraft-windows-x86_64.zip`
