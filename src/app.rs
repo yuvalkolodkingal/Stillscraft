@@ -21,6 +21,7 @@ mod ai;
 mod panels;
 mod manage_ui;
 mod process_ui;
+mod stats;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -82,7 +83,12 @@ pub struct StillscraftApp {
     pool: Pool,
     view: View,
     order: Vec<usize>,
+    /// where each id sits in `order` (rebuilt with it), so finding a photo's place isn't a scan
+    order_pos: HashMap<usize, usize>,
+    /// background thumbnail building has done everything before this place in `order`
+    backfill_next: usize,
     order_dirty: bool,
+    stats: stats::PanelStats,
     cursor: Option<usize>,
     selection: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -193,6 +199,9 @@ impl StillscraftApp {
             pool,
             view: View::Grid,
             order: Vec::new(),
+            order_pos: HashMap::new(),
+            stats: Default::default(),
+            backfill_next: 0,
             order_dirty: true,
             cursor: None,
             selection: BTreeSet::new(),
@@ -358,11 +367,18 @@ impl StillscraftApp {
                         budget -= 1;
                         let tex = ctx.load_texture(format!("t{id}"), to_color_image(&img), tex_options());
                         self.thumbs.insert(id, tex);
+                        self.thumb_lru.retain(|&x| x != id);
                         self.thumb_lru.push_back(id);
-                        while self.thumbs.len() > MAX_THUMB_TEXTURES {
-                            if let Some(old) = self.thumb_lru.pop_front()
-                                && !self.visible.contains(&old)
-                            {
+                        // Evict the oldest that aren't on screen. Visible ones go back in the queue; the
+                        // old loop dropped them from it for good and, once the queue ran dry with the
+                        // cache still full, spun forever and froze the app.
+                        let mut tries = self.thumb_lru.len();
+                        while self.thumbs.len() > MAX_THUMB_TEXTURES && tries > 0 {
+                            tries -= 1;
+                            let Some(old) = self.thumb_lru.pop_front() else { break };
+                            if self.visible.contains(&old) || old == id {
+                                self.thumb_lru.push_back(old);
+                            } else {
                                 self.thumbs.remove(&old);
                                 self.pool.forget(old, JobKind::Thumb);
                             }
@@ -379,10 +395,9 @@ impl StillscraftApp {
                         self.loupe_lru.retain(|&x| x != id);
                         self.loupe_lru.push_back(id);
                         while self.loupe.len() > MAX_LOUPE_TEXTURES {
-                            if let Some(old) = self.loupe_lru.pop_front() {
-                                self.loupe.remove(&old);
-                                self.pool.forget(old, JobKind::Loupe);
-                            }
+                            let Some(old) = self.loupe_lru.pop_front() else { break };
+                            self.loupe.remove(&old);
+                            self.pool.forget(old, JobKind::Loupe);
                         }
                     }
                 }
@@ -437,6 +452,9 @@ impl StillscraftApp {
             self.order.reverse();
         }
         self.order_dirty = false;
+        self.order_pos = self.order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+        self.backfill_next = 0;
+        self.stats.invalidate();
         let set: HashSet<usize> = self.order.iter().copied().collect();
         self.selection.retain(|id| set.contains(id));
         match self.cursor {
@@ -451,7 +469,16 @@ impl StillscraftApp {
     }
 
     fn cursor_index(&self) -> Option<usize> {
-        self.cursor.and_then(|c| self.order.iter().position(|&x| x == c))
+        self.cursor.and_then(|c| self.pos_of(c))
+    }
+
+    /// Place of `id` in `order`.
+    pub(super) fn pos_of(&self, id: usize) -> Option<usize> {
+        match self.order_pos.get(&id) {
+            Some(&p) if self.order.get(p) == Some(&id) => Some(p),
+            // `order` was swapped for a moment (Process narrows it): fall back to a scan
+            _ => self.order.iter().position(|&x| x == id),
+        }
     }
 
     fn move_cursor(&mut self, delta: isize, extend: bool) {
@@ -467,8 +494,8 @@ impl StillscraftApp {
         if extend {
             let a = self.anchor.or(self.cursor).unwrap_or(id);
             let (ia, ib) = (
-                self.order.iter().position(|&x| x == a).unwrap_or(0),
-                self.order.iter().position(|&x| x == id).unwrap_or(0),
+                self.pos_of(a).unwrap_or(0),
+                self.pos_of(id).unwrap_or(0),
             );
             let (lo, hi) = (ia.min(ib), ia.max(ib));
             self.selection = self.order[lo..=hi].iter().copied().collect();
@@ -914,6 +941,7 @@ impl eframe::App for StillscraftApp {
         self.poll_manage();
         self.keys(&ctx);
         self.handle_drops(&ctx);
+        self.refresh_stats();
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));

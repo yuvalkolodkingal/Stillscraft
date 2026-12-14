@@ -5,7 +5,7 @@
 //! queues thousands of stale jobs. Workers always take the most urgent job. Thumbnails and their
 //! cull metrics are cached on disk, keyed by file path, size, modification time and edits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -44,6 +44,9 @@ pub enum Done {
 
 struct State {
     pending: HashMap<(usize, JobKind), (i64, Job)>,
+    /// the same jobs sorted by priority, so a worker finds the next one without scanning them all
+    /// (adding a folder queues one job per photo; the scan made loading big folders quadratic)
+    by_priority: BTreeSet<(i64, usize, JobKind)>,
     running: HashSet<(usize, JobKind)>,
     done_ok: HashSet<(usize, JobKind)>,
     /// running jobs whose result is out of date (the photo was edited meanwhile): thrown away
@@ -148,10 +151,18 @@ fn run(job: &Job) -> Done {
     res.unwrap_or_else(|e| Done::Failed { id, kind: job.kind, error: format!("{e:#}") })
 }
 
+impl State {
+    fn unqueue(&mut self, key: (usize, JobKind)) {
+        if let Some((p, _)) = self.pending.remove(&key) {
+            self.by_priority.remove(&(p, key.0, key.1));
+        }
+    }
+}
+
 impl Pool {
     pub fn new(threads: usize, repaint: impl Fn() + Send + Sync + 'static) -> Pool {
         let shared = Arc::new((
-            Mutex::new(State { pending: HashMap::new(), running: HashSet::new(), done_ok: HashSet::new(), stale: HashSet::new(), generation: 0 }),
+            Mutex::new(State { pending: HashMap::new(), by_priority: BTreeSet::new(), running: HashSet::new(), done_ok: HashSet::new(), stale: HashSet::new(), generation: 0 }),
             Condvar::new(),
         ));
         let (tx, rx): (Sender<(u64, Done)>, _) = unbounded();
@@ -168,9 +179,9 @@ impl Pool {
                             let (lock, cv) = &*shared;
                             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             loop {
-                                let best = st.pending.iter().min_by_key(|(_, (p, _))| *p).map(|(k, _)| *k);
-                                if let Some(k) = best {
-                                    let (_, job) = st.pending.remove(&k).unwrap();
+                                if let Some((_, id, kind)) = st.by_priority.pop_first() {
+                                    let k = (id, kind);
+                                    let Some((_, job)) = st.pending.remove(&k) else { continue };
                                     st.running.insert(k);
                                     break (job, st.generation);
                                 }
@@ -214,6 +225,8 @@ impl Pool {
         if st.running.contains(&key) {
             return;
         }
+        st.unqueue(key);
+        st.by_priority.insert((priority, key.0, key.1));
         st.pending.insert(key, (priority, job));
         cv.notify_one();
     }
@@ -226,7 +239,7 @@ impl Pool {
     pub fn forget(&self, id: usize, kind: JobKind) {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.done_ok.remove(&(id, kind));
-        st.pending.remove(&(id, kind));
+        st.unqueue((id, kind));
         if st.running.contains(&(id, kind)) {
             st.stale.insert((id, kind));
         }
@@ -234,13 +247,16 @@ impl Pool {
 
     /// Drop queued jobs of some kinds (e.g. thumbnails that scrolled off screen).
     pub fn drop_pending(&self, kinds: &[JobKind]) {
-        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).pending.retain(|(_, k), _| !kinds.contains(k));
+        let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.retain(|(_, k), _| !kinds.contains(k));
+        st.by_priority.retain(|(_, _, k)| !kinds.contains(k));
     }
 
     /// Start over (library changed): results of older jobs are ignored.
     pub fn reset(&self) {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         st.pending.clear();
+        st.by_priority.clear();
         st.done_ok.clear();
         st.stale.clear();
         st.generation += 1;

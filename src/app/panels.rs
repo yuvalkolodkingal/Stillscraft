@@ -75,8 +75,7 @@ impl StillscraftApp {
     pub(super) fn status_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let total = self.lib.entries.len();
-            let picks = self.lib.entries.iter().filter(|e| e.flag == Flag::Pick).count();
-            let rejects = self.lib.entries.iter().filter(|e| e.flag == Flag::Reject).count();
+            let (picks, rejects) = (self.stats.picks, self.stats.rejects);
             ui.label(format!("{} shown of {total}  ·  {picks} picks  ·  {rejects} rejects", self.order.len()));
             if self.selection.len() > 1 {
                 ui.label(format!("·  {} selected", self.selection.len()));
@@ -108,10 +107,7 @@ impl StillscraftApp {
         }
         let mut remove = None;
         // photos per folder, for the tree (cheap: one pass over the library)
-        let mut direct: std::collections::BTreeMap<std::path::PathBuf, usize> = std::collections::BTreeMap::new();
-        for e in &self.lib.entries {
-            *direct.entry(e.folder.clone()).or_insert(0) += 1;
-        }
+        let mut direct = self.stats.folders.clone();
         for d in &self.extra_folders {
             direct.entry(d.clone()).or_insert(0);
         }
@@ -264,8 +260,8 @@ impl StillscraftApp {
         ui.label(RichText::new("BUCKETS").small().strong());
         let before_b = self.filter.bucket;
         ui.horizontal_wrapped(|ui| {
-            for b in crate::library::Bucket::ALL {
-                let n = self.lib.entries.iter().filter(|e| b.matches(e)).count();
+            for (i, b) in crate::library::Bucket::ALL.into_iter().enumerate() {
+                let n = self.stats.buckets[i];
                 let label = if b == crate::library::Bucket::All { b.name().to_string() } else { format!("{} {n}", b.name()) };
                 ui.selectable_value(&mut self.filter.bucket, b, label);
             }
@@ -295,7 +291,7 @@ impl StillscraftApp {
         {
             self.smart_cull();
         }
-        let mine = self.lib.entries.iter().filter(|e| e.flag != Flag::None && e.flag_source.as_deref().is_none_or(|s| s == "user")).count();
+        let mine = self.stats.mine;
         ui.horizontal(|ui| {
             if ui.button("Learn from my picks").on_hover_text(format!("{mine} photos flagged by you")).clicked() {
                 self.learn_style();
@@ -841,7 +837,13 @@ impl StillscraftApp {
                 (j >= 0 && (j as usize) < self.order.len()).then(|| (self.order[j as usize], k as i64))
             })
             .collect();
-        if self.view != View::Grid {
+        // Develop decodes the photo itself and needs the cores: no loupe previews or library
+        // backfill while it is open, only the filmstrip thumbnails on screen.
+        let developing = self.view == View::Develop;
+        if developing {
+            self.pool.drop_pending(&[JobKind::Loupe]);
+        }
+        if self.view != View::Grid && !developing {
             for (id, pri) in &near {
                 if !self.loupe.contains_key(id) && !self.pool.is_done(*id, JobKind::Loupe) && !self.failed.contains_key(&(*id, JobKind::Loupe)) {
                     if let Some(e) = self.lib.get(*id) {
@@ -857,7 +859,7 @@ impl StillscraftApp {
                     // generated earlier while off screen: load it again from the disk cache
                     self.pool.forget(id, JobKind::Thumb);
                 }
-                let pos = self.order.iter().position(|&x| x == id).unwrap_or(0) as i64;
+                let pos = self.pos_of(id).unwrap_or(0) as i64;
                 let pri = 10 + (pos - ci as i64).abs();
                 if let Some(e) = self.lib.get(id) {
                     self.pool.request(self.job(e, JobKind::Thumb), pri);
@@ -865,16 +867,20 @@ impl StillscraftApp {
             }
         }
         // build every thumbnail (and its focus metrics) in the background, slowly
-        if self.pool.pending_count() < 4 {
-            let next: Vec<Job> = self
-                .order
+        if !developing && self.pool.pending_count() < 4 {
+            let todo = |id: &usize| !self.thumbs.contains_key(id) && !self.pool.is_done(*id, JobKind::Thumb) && !self.failed.contains_key(&(*id, JobKind::Thumb));
+            // everything before `backfill_next` is built already: start there instead of walking the
+            // whole library every frame (once all thumbnails existed, that walk never stopped)
+            let start = self.backfill_next.min(self.order.len());
+            let skip = self.order[start..].iter().take_while(|id| !todo(id)).count();
+            let from = start + skip;
+            let next: Vec<Job> = self.order[from..]
                 .iter()
-                .filter(|id| {
-                    !self.thumbs.contains_key(id) && !self.pool.is_done(**id, JobKind::Thumb) && !self.failed.contains_key(&(**id, JobKind::Thumb))
-                })
+                .filter(|id| todo(id))
                 .take(16)
                 .filter_map(|id| self.lib.get(*id).map(|e| self.job(e, JobKind::Thumb)))
                 .collect();
+            self.backfill_next = from;
             for (i, j) in next.into_iter().enumerate() {
                 self.pool.request(j, 100_000 + i as i64);
             }
@@ -903,7 +909,20 @@ impl StillscraftApp {
         d.ai_settings = Some(self.ai.settings.clone());
         let saved = d.ui(ui);
         if let Some(edited) = saved {
-            self.mark_edited(id, edited);
+            // Use the preview already on screen for the thumbnail instead of decoding the RAW again
+            // on every autosave. The cached thumbnail is rebuilt once, when Develop closes.
+            match d.thumbnail(crate::jobs::THUMB_EDGE) {
+                Some(img) => {
+                    if let Some(e) = self.lib.get_mut(id) {
+                        e.edited = edited;
+                    }
+                    self.pool.forget(id, JobKind::Thumb);
+                    self.failed.remove(&(id, JobKind::Thumb));
+                    let tex = ui.ctx().load_texture(format!("t{id}"), super::to_color_image(&img), super::tex_options());
+                    self.thumbs.insert(id, tex);
+                }
+                None => self.mark_edited(id, edited),
+            }
         }
     }
 
