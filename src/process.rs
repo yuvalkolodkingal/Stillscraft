@@ -111,6 +111,38 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
 }
 
 fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull::AiSettings>, tx: &Sender<Msg>) -> anyhow::Result<()> {
+    // Auto edit first and on its own: the keyword messages below make the UI thread write the
+    // sidecar, so nothing here may hold an older copy of it while that happens.
+    if job.auto_edit {
+        let (base, _) = Edits::from_stack(&crate::sidecar::Sidecar::load(&job.primary)?.stack());
+        if !(skip_edited && !base.is_default()) {
+            let (full, is_raw) = crate::formats::load_linear(&job.primary)?;
+            let small = full.downscaled(crate::auto::AUTO_EDGE * 2);
+            drop(full);
+            let edits = match mode {
+                EditMode::Algorithmic => crate::auto::algorithmic(&small, is_raw, &base),
+                EditMode::Ai => {
+                    let s = ai.ok_or_else(|| anyhow::anyhow!("add an AI key in AI cull settings first"))?;
+                    let mut neutral = base.clone();
+                    for k in crate::auto::Knob::ALL {
+                        *k.get(&mut neutral) = 0.0;
+                    }
+                    let geo = crate::pipeline::apply_geometry(&small, &neutral);
+                    let img = crate::pipeline::to_rgb8(&crate::pipeline::render(&geo, is_raw, &neutral, &crate::pipeline::AiMasks::default()));
+                    let mut jpeg = Vec::new();
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut jpeg), 88).encode_image(&img)?;
+                    let dirs = crate::ai_cull::edit_directions(s, &jpeg)?;
+                    crate::auto::guided(&small, is_raw, &base, &dirs)
+                }
+            };
+            // read the sidecar again right before writing, so nothing written meanwhile is lost
+            let mut sc = crate::sidecar::Sidecar::load(&job.primary)?;
+            let stack = edits.to_stack(&sc.stack());
+            sc.set_stack(stack);
+            sc.save(&job.primary)?;
+            let _ = tx.send(Msg::Edited(job.id, !edits.is_default()));
+        }
+    }
     if job.categorize {
         let pv = crate::formats::load_preview(&job.preview, 384, false)?;
         let _ = tx.send(Msg::Categories(job.id, categorize(&pv.img, &job.faces, job.meta.as_ref())));
@@ -119,36 +151,6 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
         let s = ai.ok_or_else(|| anyhow::anyhow!("add an AI key in AI cull settings first"))?;
         let jpeg = crate::ai_cull::upload_jpeg(&job.preview, 768)?;
         let _ = tx.send(Msg::Content(job.id, crate::ai_cull::content_tags(s, &jpeg)?));
-    }
-    if job.auto_edit {
-        let mut sc = crate::sidecar::Sidecar::load(&job.primary)?;
-        let (base, _) = Edits::from_stack(&sc.stack());
-        if skip_edited && !base.is_default() {
-            return Ok(());
-        }
-        let (full, is_raw) = crate::formats::load_linear(&job.primary)?;
-        let small = full.downscaled(crate::auto::AUTO_EDGE * 2);
-        drop(full);
-        let edits = match mode {
-            EditMode::Algorithmic => crate::auto::algorithmic(&small, is_raw, &base),
-            EditMode::Ai => {
-                let s = ai.ok_or_else(|| anyhow::anyhow!("add an AI key in AI cull settings first"))?;
-                let mut neutral = base.clone();
-                for k in crate::auto::Knob::ALL {
-                    *k.get(&mut neutral) = 0.0;
-                }
-                let geo = crate::pipeline::apply_geometry(&small, &neutral);
-                let img = crate::pipeline::to_rgb8(&crate::pipeline::render(&geo, is_raw, &neutral, &crate::pipeline::AiMasks::default()));
-                let mut jpeg = Vec::new();
-                image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut jpeg), 88).encode_image(&img)?;
-                let dirs = crate::ai_cull::edit_directions(s, &jpeg)?;
-                crate::auto::guided(&small, is_raw, &base, &dirs)
-            }
-        };
-        let stack = edits.to_stack(&sc.stack());
-        sc.set_stack(stack);
-        sc.save(&job.primary)?;
-        let _ = tx.send(Msg::Edited(job.id, !edits.is_default()));
     }
     Ok(())
 }

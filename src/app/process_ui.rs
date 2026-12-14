@@ -257,6 +257,111 @@ impl StillscraftApp {
         ui.separator();
     }
 
+    pub(super) fn collections_ui(&mut self, ui: &mut Ui) {
+        use crate::collections::{self as col, Collection, Kind, Rules};
+        ui.label(RichText::new("COLLECTIONS").small().strong());
+        let sel: Vec<std::path::PathBuf> = {
+            let ids: Vec<usize> = if self.selection.is_empty() { self.cursor.into_iter().collect() } else { self.selection.iter().copied().collect() };
+            ids.iter().filter_map(|id| self.lib.get(*id).map(|e| e.primary.clone())).collect()
+        };
+        let mut changed = false;
+        let mut delete = None;
+        let mut clicked = None;
+        for (i, c) in self.collections.iter_mut().enumerate() {
+            let label = match &c.kind {
+                Kind::Photos(p) => format!("{} ({})", c.name, p.len()),
+                Kind::Smart(_) => format!("⚙ {}", c.name),
+            };
+            let r = ui.selectable_label(self.active_collection == Some(i), label);
+            if r.clicked() {
+                clicked = Some(i);
+            }
+            r.context_menu(|ui| {
+                if matches!(c.kind, Kind::Photos(_)) {
+                    if ui.button(format!("Add {} selected photos", sel.len())).clicked() {
+                        col::add(c, &sel);
+                        changed = true;
+                        ui.close();
+                    }
+                    if ui.button(format!("Remove {} selected photos", sel.len())).clicked() {
+                        col::remove(c, &sel);
+                        changed = true;
+                        ui.close();
+                    }
+                }
+                if ui.button("Delete collection").clicked() {
+                    delete = Some(i);
+                    ui.close();
+                }
+            });
+        }
+        if let Some(i) = clicked {
+            if self.active_collection == Some(i) {
+                self.active_collection = None;
+                self.filter.collection = None;
+            } else {
+                self.active_collection = Some(i);
+                match &self.collections[i].kind {
+                    Kind::Photos(_) => self.filter.collection = self.collections[i].paths().map(std::sync::Arc::new),
+                    Kind::Smart(r) => {
+                        let folder = self.filter.folder.clone();
+                        self.filter = r.to_filter();
+                        self.filter.folder = folder;
+                    }
+                }
+            }
+            self.order_dirty = true;
+        }
+        if let Some(i) = delete {
+            self.collections.remove(i);
+            if self.active_collection == Some(i) {
+                self.active_collection = None;
+                self.filter.collection = None;
+            } else if let Some(a) = self.active_collection.filter(|a| *a > i) {
+                self.active_collection = Some(a - 1);
+            }
+            changed = true;
+            self.order_dirty = true;
+        }
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.new_collection).hint_text("New collection name").desired_width(140.0));
+        });
+        let name = self.new_collection.trim().to_string();
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(!name.is_empty() && !sel.is_empty(), egui::Button::new(format!("New from {} selected", sel.len()))).clicked() {
+                self.collections.push(Collection { name: name.clone(), kind: Kind::Photos(sel.clone()) });
+                self.new_collection.clear();
+                changed = true;
+            }
+            let rules = Rules::from_filter(&self.filter);
+            if ui
+                .add_enabled(!name.is_empty() && !rules.is_empty(), egui::Button::new("Save filter as smart"))
+                .on_hover_text("A smart collection keeps showing whatever matches the current filters (rating, flag, label, keyword, date, bucket)")
+                .clicked()
+            {
+                self.collections.push(Collection { name: name.clone(), kind: Kind::Smart(rules) });
+                self.new_collection.clear();
+                changed = true;
+            }
+        });
+        if self.collections.is_empty() {
+            ui.label(RichText::new("Right-click a collection to add or remove photos.").weak().small());
+        }
+        if changed {
+            if let Some(i) = self.active_collection
+                && let Some(c) = self.collections.get(i)
+                && matches!(c.kind, Kind::Photos(_))
+            {
+                self.filter.collection = c.paths().map(std::sync::Arc::new);
+                self.order_dirty = true;
+            }
+            if let Err(e) = col::save(&self.collections) {
+                self.toast(format!("Could not save collections: {e}"));
+            }
+        }
+        ui.separator();
+    }
+
     /// Keyword list in the library panel: click one to show only those photos.
     pub(super) fn keyword_filter_ui(&mut self, ui: &mut Ui) {
         let all = self.lib.all_keywords();
@@ -536,6 +641,13 @@ impl StillscraftApp {
 
     /// Point a photo at its files' new places after a move.
     fn relocate(&mut self, id: usize, moves: &[process::Move]) {
+        let mut col_changed = false;
+        for m in moves {
+            col_changed |= crate::collections::relocate(&mut self.collections, &m.from, &m.to);
+        }
+        if col_changed {
+            let _ = crate::collections::save(&self.collections);
+        }
         if let Some(e) = self.lib.get_mut(id) {
             for m in moves {
                 if e.primary == m.from {
@@ -554,9 +666,18 @@ impl StillscraftApp {
     fn undo_organize(&mut self) {
         match process::undo_last() {
             Ok(back) => {
-                let ids: Vec<usize> = self.lib.entries.iter().map(|e| e.id).collect();
-                for id in ids {
-                    self.relocate(id, &back);
+                let by_from: std::collections::HashMap<&std::path::Path, &process::Move> = back.iter().map(|m| (m.from.as_path(), m)).collect();
+                let work: Vec<(usize, Vec<process::Move>)> = self
+                    .lib
+                    .entries
+                    .iter()
+                    .filter_map(|e| {
+                        let mv: Vec<process::Move> = e.files().into_iter().filter_map(|f| by_from.get(f).map(|m| (*m).clone())).collect();
+                        (!mv.is_empty()).then_some((e.id, mv))
+                    })
+                    .collect();
+                for (id, mv) in work {
+                    self.relocate(id, &mv);
                 }
                 self.order_dirty = true;
                 self.toast(format!("Moved {} files back", back.len()));

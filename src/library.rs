@@ -186,7 +186,7 @@ pub enum SortBy {
     Person,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FlagFilter {
     All,
     Picks,
@@ -196,7 +196,7 @@ pub enum FlagFilter {
 }
 
 /// Aftershoot-style buckets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Bucket {
     All,
     Selected,
@@ -249,11 +249,13 @@ pub struct Filter {
     pub keyword: Option<String>,
     /// only photos taken on this day ("YYYY-MM-DD") or in this month ("YYYY-MM") or year ("YYYY")
     pub date: Option<String>,
+    /// only photos in this collection (primary file paths)
+    pub collection: Option<std::sync::Arc<std::collections::HashSet<PathBuf>>>,
 }
 
 impl Default for Filter {
     fn default() -> Self {
-        Filter { flag: FlagFilter::All, min_rating: 0, label: None, folder: None, text: String::new(), edited_only: false, bucket: Bucket::All, person: None, keyword: None, date: None }
+        Filter { flag: FlagFilter::All, min_rating: 0, label: None, folder: None, text: String::new(), edited_only: false, bucket: Bucket::All, person: None, keyword: None, date: None, collection: None }
     }
 }
 
@@ -284,6 +286,7 @@ impl Filter {
             && self.folder.as_ref().is_none_or(|f| e.primary.starts_with(f))
             && (!self.edited_only || e.edited)
             && self.bucket.matches(e)
+            && self.collection.as_ref().is_none_or(|c| c.contains(&e.primary))
             && self.date.as_ref().is_none_or(|d| e.day().starts_with(d.as_str()))
             && self.keyword.as_ref().is_none_or(|k| e.keywords.iter().any(|x| x.eq_ignore_ascii_case(k)))
             && (self.text.is_empty() || {

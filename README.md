@@ -17,13 +17,15 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 - **Faces and people**: on-device face detection and recognition. Faces are grouped into people you can name; click a person to show only their photos, or sort by person. The info panel zooms in on every face and shows whether the eyes are open.
 - **Buckets**: Selected, Highlights, Closed eyes, Blurry, Duplicates and People, each with a count.
 - **Spray can** (`B` in the grid): drag across thumbnails to paint a flag, rating, label or keyword.
-- **Keywords and categories**, shown in the library panel as filters.
+- **Keywords and categories**, shown in the library panel as filters. **Content tags** (dog, beach, night sky…) from the AI you choose.
+- **Dates**: photos grouped by month and day. Click a day to cull, edit or process just that day. Sort oldest or newest first.
+- **Collections** of hand-picked photos and **smart collections** (a saved filter), like Lightroom Classic.
 - **Lightroom and Capture One sync**: ratings, rejects, labels and keywords go into `.xmp` files next to RAW photos (can be turned off), and existing XMP ratings are read on import.
 - **AI cull** with your own API key: Google Gemini, TypeSafe's Jev decision model (directly or through OpenRouter), or any OpenAI-compatible service (OpenAI, OpenRouter, or a local Ollama / LM Studio).
   Bursts are sent together so the model picks the best frame. Verdicts are stored in the sidecar and only become flags when you press *Apply*.
 
 **Process folder, in one click**
-- Auto cull, categorize (People, Portrait, Group, Landscape, Nature, Sunset, Night, Astro, Indoor, Monochrome, Close-up), auto edit every photo (no AI, or with Jev), and sort the files into `Year/Year-Month-Day` folders.
+- Auto cull, AI content tags, categorize (People, Portrait, Group, Landscape, Nature, Sunset, Night, Astro, Indoor, Monochrome, Close-up), auto edit every photo (no AI, or with Jev), and sort the files into `Year/Year-Month-Day` folders.
 - Sorting into folders moves each photo with its sidecars, and can be undone, even after a restart.
 
 **Opens almost anything**
@@ -38,7 +40,7 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 - Presets: nine built in (Natural, Vivid, Matte film, Warm sunset, Cool blue, two B&W, Night sky, Portrait soft) plus your own. Apply one to many photos from the library.
 - Masks: brush, linear and radial gradients, luminance range, colour range, **subject** and **sky**, combined with add / subtract / intersect, each with its own local adjustments.
 - Subject detection runs on-device with a bundled U²-Net model; sky detection is a fast colour and gradient flood fill.
-- **Auto edit**: fully algorithmic (no key, no internet), or *Auto with Jev*, where Jev decides which settings to change and which way and the algorithms set the amounts.
+- **Auto edit**: fully algorithmic (no key, no internet), or *Auto with AI*, where the AI you chose (Gemini, an OpenAI-compatible model, or Jev) decides which settings to change and which way and the algorithms set the amounts.
 - Before/after split view, unlimited undo, copy and paste settings across photos. Edits are non-destructive.
 
 **Export**
@@ -74,6 +76,9 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 Open *AI cull → Settings* in the library panel, choose a provider, paste your key and press *List models for this key* to pick a model.
 Keys are stored only on your computer (`~/.config/stillscraft/ai.json` on Linux, `%APPDATA%\stillscraft\ai.json` on Windows),
 or read from `GEMINI_API_KEY` / `JEV_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY`. Downscaled copies (1024 px by default) of the photos you judge are uploaded to that provider.
+
+*Test connection* checks the key and model with one tiny request. On OpenRouter, use `typesafe/jev-1.14` (1.13 cannot see photos);
+short names like `jev-1.14` are fixed up, and a Jev model picked under *OpenAI-compatible* is sent to OpenRouter's Decisions API automatically.
 
 With Jev, each photo gets a keep/maybe/reject decision and a quality level with confidence, and for a burst Jev also picks the best frame;
 image input uses Jev's image mode (`TypeSafe-Danger-Zone-Images`).

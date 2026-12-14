@@ -186,6 +186,7 @@ impl StillscraftApp {
         }
         ui.separator();
         self.dates_ui(ui);
+        self.collections_ui(ui);
         self.keyword_filter_ui(ui);
         ui.label(RichText::new("BUCKETS").small().strong());
         let before_b = self.filter.bucket;

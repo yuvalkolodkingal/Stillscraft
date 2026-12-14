@@ -3,6 +3,7 @@
 mod ai_cull;
 mod app;
 mod auto;
+mod collections;
 mod cull;
 mod develop;
 mod edits;

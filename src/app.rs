@@ -124,6 +124,9 @@ pub struct StillscraftApp {
     spray_keyword: String,
     keyword_input: String,
     process: process_ui::ProcessUi,
+    collections: Vec<crate::collections::Collection>,
+    active_collection: Option<usize>,
+    new_collection: String,
 }
 
 struct CullUi {
@@ -234,6 +237,9 @@ impl StillscraftApp {
             spray_keyword: String::new(),
             keyword_input: String::new(),
             process: process_ui::ProcessUi::default(),
+            collections: crate::collections::load(),
+            active_collection: None,
+            new_collection: String::new(),
         };
         crate::library::WRITE_XMP.store(!persist.no_xmp, std::sync::atomic::Ordering::Relaxed);
         app.lib.style = crate::cull::Style::load();
