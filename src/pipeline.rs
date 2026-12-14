@@ -130,6 +130,60 @@ fn filmic(x: f32) -> f32 {
     (GREY * o.exp2()).min(1.0)
 }
 
+/// Tone map + sRGB encoding as a table over sqrt(x), which gives fine steps in the shadows where the
+/// curve is steepest. Values past the table's end are exactly 1 (the curve has reached white).
+pub struct DisplayLut {
+    xmax: f32,
+    table: Vec<f32>,
+    exact: fn(f32) -> f32,
+}
+
+const LUT_SIZE: usize = 1 << 18;
+
+impl DisplayLut {
+    fn build(exact: fn(f32) -> f32) -> DisplayLut {
+        // where the curve reaches white (1.0 for display values, a few stops over for filmic)
+        let mut xmax = 1.0f32;
+        while exact(xmax) < 1.0 && xmax < 4096.0 {
+            xmax *= 2.0;
+        }
+        let table = (0..=LUT_SIZE + 1).map(|i| {
+            let u = (i.min(LUT_SIZE)) as f32 / LUT_SIZE as f32;
+            exact(u * u * xmax)
+        }).collect();
+        DisplayLut { xmax, table, exact }
+    }
+
+    #[inline]
+    pub fn get(&self, x: f32) -> f32 {
+        if !(x > 0.0) {
+            return (self.exact)(x.max(0.0));
+        }
+        if x >= self.xmax {
+            return (self.exact)(x);
+        }
+        let f = (x / self.xmax).sqrt() * LUT_SIZE as f32;
+        let i = f as usize;
+        let t = f - i as f32;
+        let (a, b) = (self.table[i], self.table[i + 1]);
+        a + (b - a) * t
+    }
+}
+
+fn display_exact_raw(x: f32) -> f32 {
+    linear_to_srgb(filmic(x))
+}
+
+fn display_exact_raster(x: f32) -> f32 {
+    linear_to_srgb(x.clamp(0.0, 1.0))
+}
+
+pub fn display_lut(is_raw: bool) -> &'static DisplayLut {
+    static RAW: std::sync::OnceLock<DisplayLut> = std::sync::OnceLock::new();
+    static RASTER: std::sync::OnceLock<DisplayLut> = std::sync::OnceLock::new();
+    if is_raw { RAW.get_or_init(|| DisplayLut::build(display_exact_raw)) } else { RASTER.get_or_init(|| DisplayLut::build(display_exact_raster)) }
+}
+
 /// Apply local adjustments to one pixel (in place).
 #[inline]
 fn local_pixel(p: &mut [f32], a: &LocalAdj, gains: [f32; 3], m: f32, l: f32, detail: f32) {
@@ -167,8 +221,63 @@ pub fn render(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks) -> RgbF {
 /// Like [`render`], and also returns the coverage of mask layer `show_mask` (for the overlay),
 /// computed exactly as the pipeline uses it.
 pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: Option<usize>) -> (RgbF, Option<Plane>) {
-    let (w, h) = (img.w, img.h);
-    let scale = w.max(h) as f32 / 2000.0;
+    let out = scene_stage(img, is_raw, e);
+    let bases = needs_bases(e).then(|| make_bases(&out));
+    finish(out, bases.as_ref(), is_raw, e, ai, show_mask)
+}
+
+/// What a slider drag in Develop leaves unchanged: the white balance / exposure / noise
+/// reduction / dehaze result and the planes derived from it. Dragging any later slider
+/// (highlights, contrast, colour, masks…) skips this part, which is the slowest one.
+#[derive(Default)]
+pub struct StageCache {
+    key: Option<[u32; 7]>,
+    out: Option<RgbF>,
+    bases: Option<Bases>,
+}
+
+impl StageCache {
+    pub fn clear(&mut self) {
+        *self = StageCache::default();
+    }
+}
+
+fn stage_key(is_raw: bool, e: &Edits) -> [u32; 7] {
+    [e.temperature.to_bits(), e.tint.to_bits(), e.exposure.to_bits(), e.nr_luma.to_bits(), e.nr_chroma.to_bits(), e.dehaze.to_bits(), is_raw as u32]
+}
+
+/// [`render_ext`] reusing `cache`. The cache belongs to one source image: clear it when `img` changes.
+pub fn render_cached(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: Option<usize>, cache: &mut StageCache) -> (RgbF, Option<Plane>) {
+    let key = stage_key(is_raw, e);
+    if cache.key != Some(key) || cache.out.as_ref().is_none_or(|o| (o.w, o.h) != (img.w, img.h)) {
+        *cache = StageCache { key: Some(key), out: Some(scene_stage(img, is_raw, e)), bases: None };
+    }
+    let Some(stage) = cache.out.as_ref() else { unreachable!() };
+    if needs_bases(e) && cache.bases.is_none() {
+        cache.bases = Some(make_bases(stage));
+    }
+    let bases = if needs_bases(e) { cache.bases.as_ref() } else { None };
+    finish(stage.clone(), bases, is_raw, e, ai, show_mask)
+}
+
+fn needs_bases(e: &Edits) -> bool {
+    let need_tone = e.highlights != 0.0 || e.shadows != 0.0 || e.whites != 0.0 || e.blacks != 0.0;
+    let need_detail = e.clarity != 0.0 || e.masks.iter().any(|m| m.enabled && m.adj.clarity != 0.0);
+    let need_local_tone = e.masks.iter().any(|m| m.enabled && (m.adj.highlights != 0.0 || m.adj.shadows != 0.0));
+    need_tone || need_detail || need_local_tone
+}
+
+fn make_bases(out: &RgbF) -> Bases {
+    let scale = out.w.max(out.h) as f32 / 2000.0;
+    let l = log_lum(out);
+    let r = (40.0 * scale).round().max(1.0) as usize;
+    let m = guided_self(&l, r, 0.36);
+    Bases { l, m }
+}
+
+/// Steps 1 and 1b: white balance, exposure, noise reduction and dehaze, on scene values.
+fn scene_stage(img: &RgbF, is_raw: bool, e: &Edits) -> RgbF {
+    let scale = img.w.max(img.h) as f32 / 2000.0;
     let mut out = img.clone();
 
     // 1. white balance shift and exposure (one gain per channel)
@@ -191,21 +300,18 @@ pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: 
     if e.dehaze != 0.0 {
         crate::looks::dehaze(&mut out, e.dehaze / 100.0);
     }
+    out
+}
 
+/// Steps 2 to 10, on the result of [`scene_stage`].
+fn finish(mut out: RgbF, bases: Option<&Bases>, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: Option<usize>) -> (RgbF, Option<Plane>) {
+    let (w, h) = (out.w, out.h);
+    let scale = w.max(h) as f32 / 2000.0;
     let need_tone = e.highlights != 0.0 || e.shadows != 0.0 || e.whites != 0.0 || e.blacks != 0.0;
     let need_detail = e.clarity != 0.0 || e.masks.iter().any(|m| m.enabled && m.adj.clarity != 0.0);
-    let need_local_tone = e.masks.iter().any(|m| m.enabled && (m.adj.highlights != 0.0 || m.adj.shadows != 0.0));
-    let bases = if need_tone || need_detail || need_local_tone {
-        let l = log_lum(&out);
-        let r = (40.0 * scale).round().max(1.0) as usize;
-        let m = guided_self(&l, r, 0.36);
-        Some(Bases { l, m })
-    } else {
-        None
-    };
 
     // 2. highlights / shadows / whites / blacks
-    if need_tone && let Some(b) = &bases {
+    if need_tone && let Some(b) = bases {
         let (hl, sh, wh, bl) = (e.highlights, e.shadows, e.whites, e.blacks);
         out.data.par_chunks_mut(3).enumerate().for_each(|(i, p)| {
             let ev = tone_ev(b.m.data[i], b.l.data[i], hl, sh, wh, bl);
@@ -303,7 +409,7 @@ pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: 
                 if m <= 1e-4 {
                     return;
                 }
-                let (bm, bl) = bases.as_ref().map(|b| (b.m.data[i], b.l.data[i])).unwrap_or((0.0, 0.0));
+                let (bm, bl) = bases.map(|b| (b.m.data[i], b.l.data[i])).unwrap_or((0.0, 0.0));
                 let d = detail.as_ref().map(|d| d.data[i]).unwrap_or(0.0);
                 let mut q = [p[0], p[1], p[2]];
                 local_pixel(&mut q, a, lg, bm, bl, d);
@@ -314,11 +420,12 @@ pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: 
         }
     }
 
-    // 7. tone map and display encoding
-    out.data.par_chunks_mut(3).for_each(|p| {
-        for c in p.iter_mut() {
-            let v = if is_raw { filmic(*c) } else { c.clamp(0.0, 1.0) };
-            *c = linear_to_srgb(v);
+    // 7. tone map and display encoding (through a table: log2, tanh and powf per channel were a
+    // third of a preview render)
+    let lut = display_lut(is_raw);
+    out.data.par_chunks_mut(3 * 1024).for_each(|chunk| {
+        for c in chunk.iter_mut() {
+            *c = lut.get(*c);
         }
     });
 
@@ -430,6 +537,45 @@ mod tests {
     }
 
     #[test]
+    fn display_table_matches_the_exact_curve() {
+        for (is_raw, exact) in [(true, display_exact_raw as fn(f32) -> f32), (false, display_exact_raster)] {
+            let lut = display_lut(is_raw);
+            let mut worst = 0.0f32;
+            for i in 0..200_000 {
+                let x = (i as f32 / 200_000.0).powi(3) * 40.0;
+                worst = worst.max((lut.get(x) - exact(x)).abs());
+            }
+            for x in [-1.0, 0.0, 1e-9, 1e-4, 0.18, 1.0, 50.0, 1e6] {
+                worst = worst.max((lut.get(x) - exact(x)).abs());
+            }
+            // under one step of a 16-bit TIFF export
+            assert!(worst < 1.0 / 65535.0, "raw {is_raw}: off by {worst}");
+        }
+    }
+
+    #[test]
+    fn cached_render_matches_a_fresh_one() {
+        let mut img = RgbF::new(96, 64);
+        for (i, v) in img.data.iter_mut().enumerate() {
+            *v = (i % 251) as f32 / 251.0 * 1.3;
+        }
+        let ai = AiMasks::default();
+        let mut cache = StageCache::default();
+        let mut e = Edits { exposure: 0.4, nr_luma: 20.0, highlights: -40.0, shadows: 30.0, clarity: 10.0, ..Default::default() };
+        for step in 0..4 {
+            match step {
+                1 => e.contrast = 25.0,
+                2 => e.exposure = -0.2,
+                3 => e.highlights = 0.0,
+                _ => {}
+            }
+            let (a, _) = render_cached(&img, true, &e, &ai, None, &mut cache);
+            let (b, _) = render_ext(&img, true, &e, &ai, None);
+            assert_eq!(a.data, b.data, "step {step}");
+        }
+    }
+
+    #[test]
     fn filmic_is_monotone_and_keeps_grey() {
         assert!((filmic(GREY) - GREY).abs() < 1e-6);
         let mut last = 0.0;
@@ -478,5 +624,64 @@ mod tests {
         let e = Edits { turns: 1, crop: Some([0.0, 0.0, 0.5, 0.5]), ..Default::default() };
         let g = apply_geometry(&img, &e);
         assert_eq!((g.w, g.h), (10, 20));
+    }
+}
+
+/// Speed check, not part of the normal run:
+/// `cargo test --release bench_render -- --ignored --nocapture`
+#[cfg(test)]
+mod bench {
+    use super::*;
+
+    fn scene(w: usize, h: usize) -> RgbF {
+        let mut img = RgbF::new(w, h);
+        let mut seed = 1u32;
+        for y in 0..h {
+            for x in 0..w {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = (seed >> 9) as f32 / (1u32 << 23) as f32 * 0.02;
+                let i = (y * w + x) * 3;
+                img.data[i] = x as f32 / w as f32 * 1.5 + n;
+                img.data[i + 1] = y as f32 / h as f32 + n;
+                img.data[i + 2] = ((x + y) % 97) as f32 / 97.0 * 0.4 + n;
+            }
+        }
+        img
+    }
+
+    fn time(label: &str, img: &RgbF, e: &Edits) {
+        let ai = AiMasks::default();
+        let _ = render(img, true, e, &ai);
+        let t = std::time::Instant::now();
+        let n = 5;
+        for _ in 0..n {
+            std::hint::black_box(render(img, true, e, &ai));
+        }
+        eprintln!("{label}: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_render() {
+        let basic = Edits { exposure: 0.3, contrast: 20.0, highlights: -30.0, shadows: 25.0, vibrance: 15.0, ..Default::default() };
+        let heavy = Edits { clarity: 20.0, texture: 15.0, nr_luma: 30.0, nr_chroma: 40.0, dehaze: 10.0, sharpen: 40.0, vignette: -20.0, ..basic.clone() };
+        for (w, h, name) in [(2048, 1365, "preview 2048"), (6000, 4000, "full 24 MP")] {
+            let img = scene(w, h);
+            time(&format!("{name} basic"), &img, &basic);
+            time(&format!("{name} heavy"), &img, &heavy);
+            if w < 3000 {
+                // dragging contrast with the heavy edit: what a slider move costs in Develop
+                let mut cache = StageCache::default();
+                let ai = AiMasks::default();
+                let mut e = heavy.clone();
+                let _ = render_cached(&img, true, &e, &ai, None, &mut cache);
+                let t = std::time::Instant::now();
+                for i in 0..5 {
+                    e.contrast = 20.0 + i as f32;
+                    std::hint::black_box(render_cached(&img, true, &e, &ai, None, &mut cache));
+                }
+                eprintln!("{name} heavy, slider drag: {:.1} ms", t.elapsed().as_secs_f64() * 1000.0 / 5.0);
+            }
+        }
     }
 }

@@ -205,12 +205,7 @@ impl StillscraftApp {
 
     /// Dates in the library panel, by month: click a day (or a month) to work on just those photos.
     pub(super) fn dates_ui(&mut self, ui: &mut Ui) {
-        let mut days: std::collections::BTreeMap<String, usize> = Default::default();
-        for e in &self.lib.entries {
-            if self.filter.folder.as_ref().is_none_or(|f| e.primary.starts_with(f)) {
-                *days.entry(e.day()).or_default() += 1;
-            }
-        }
+        let days = self.stats.days.clone();
         if days.is_empty() {
             return;
         }
@@ -367,7 +362,7 @@ impl StillscraftApp {
 
     /// Keyword list in the library panel: click one to show only those photos.
     pub(super) fn keyword_filter_ui(&mut self, ui: &mut Ui) {
-        let all = self.lib.all_keywords();
+        let all = std::mem::take(&mut self.stats.keywords);
         if all.is_empty() {
             return;
         }
@@ -381,6 +376,7 @@ impl StillscraftApp {
                 }
             }
         });
+        self.stats.keywords = all;
         if self.filter.keyword != before {
             self.order_dirty = true;
         }
