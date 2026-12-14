@@ -510,6 +510,44 @@ fn ask_vision(s: &AiSettings, text: &str, images: &[&[u8]], label_photos: bool) 
     }
 }
 
+/// Things Jev is asked about for content tags (Jev answers fixed questions, so it needs a list).
+const CONTENT_VOCAB: [&str; 36] = [
+    "person", "child", "group of people", "animal", "dog", "cat", "bird", "flower", "tree", "forest", "mountain", "beach",
+    "sea", "lake or river", "sky", "clouds", "sunset or sunrise", "night sky", "stars", "moon", "city", "street", "building",
+    "architecture", "car", "food", "interior", "snow", "rain", "desert", "park", "plant", "water", "road", "sport", "event",
+];
+
+/// What is in the photo, as short lowercase tags (like Lightroom's content keywords).
+pub fn content_tags(s: &AiSettings, jpeg: &[u8]) -> anyhow::Result<Vec<String>> {
+    let s = &effective(s);
+    let mut tags: Vec<String> = if s.provider == Provider::Jev {
+        let mut q = serde_json::Map::new();
+        for (i, t) in CONTENT_VOCAB.iter().enumerate() {
+            q.insert(
+                format!("t{i}"),
+                json!({"type": "noul", "instructions": format!("Does this photo clearly show {t}?"), "criteria": {"true": format!("{t} is clearly visible"), "false": format!("no {t}, or only a tiny unimportant part")}}),
+            );
+        }
+        let (answers, _) = jev_ask(s, &[Part::Jpeg(jpeg)], Value::Object(q))?;
+        CONTENT_VOCAB
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| answers[format!("t{i}")]["noul"].as_f64().is_some_and(|p| p >= 0.6))
+            .map(|(_, t)| t.to_string())
+            .collect()
+    } else {
+        let text = "List what is in this photo as 3 to 12 short lowercase English tags: main subjects, objects, scene, \
+                    setting, activity, season, weather and time of day. Use common words (\"dog\", \"beach\", \"night sky\"). \
+                    Answer with JSON only: {\"tags\": [\"...\"]}";
+        let v = extract_json(&ask_vision(s, text, &[jpeg], false)?)?;
+        v["tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str()).map(|t| t.trim().to_lowercase()).collect()
+    };
+    tags.retain(|t| !t.is_empty() && t.len() <= 40);
+    tags.dedup();
+    tags.truncate(15);
+    Ok(tags)
+}
+
 /// Check the key and model with a tiny request (no photos). Returns what answered.
 pub fn test_connection(s: &AiSettings) -> anyhow::Result<String> {
     let s = &effective(s);
@@ -1013,6 +1051,44 @@ mod tests {
     fn prompt_mentions_count_and_taste() {
         let p = prompt(4, "I love silhouettes");
         assert!(p.contains("4 photos") && p.contains("silhouettes"));
+    }
+
+    /// One-request local OpenAI-compatible server answering `content`; returns the base URL.
+    fn one_shot(content: &'static str) -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(sock.try_clone().unwrap());
+            let (mut len, mut line) = (0usize, String::new());
+            loop {
+                line.clear();
+                r.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; len];
+            r.read_exact(&mut body).unwrap();
+            let resp = json!({"choices": [{"message": {"content": content}}]}).to_string();
+            write!(sock, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len()).unwrap();
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    #[test]
+    fn content_tags_and_auto_edit_with_a_vision_model() {
+        let s = |base| AiSettings { provider: Provider::OpenAi, openai_base: base, openai_model: "vision-x".into(), openai_key: "k".into(), ..Default::default() };
+        let tags = content_tags(&s(one_shot(r#"{"tags": ["Dog", "beach", "sunset"]}"#)), &[0xFF, 0xD8]).unwrap();
+        assert_eq!(tags, vec!["dog", "beach", "sunset"]);
+        let d = edit_directions(&s(one_shot(r#"{"exposure": {"dir": "up", "confidence": 0.8}, "vibrance": {"dir": "keep"}}"#)), &[0xFF, 0xD8]).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].1, crate::auto::Dir::Up);
     }
 
     /// End-to-end request against a tiny local OpenAI-compatible server.

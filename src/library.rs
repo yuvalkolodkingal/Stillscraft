@@ -55,6 +55,10 @@ impl Entry {
         }
         v
     }
+    /// Capture day as "YYYY-MM-DD" (local time of the camera).
+    pub fn day(&self) -> String {
+        chrono::DateTime::from_timestamp_millis(self.time_key()).map(|t| t.naive_utc().format("%Y-%m-%d").to_string()).unwrap_or_default()
+    }
     pub fn time_key(&self) -> i64 {
         self.meta.as_ref().and_then(|m| m.time_ms).unwrap_or(self.mtime * 1000)
     }
@@ -174,6 +178,8 @@ pub fn build_entries(files: Vec<PathBuf>, first_id: usize) -> Vec<Entry> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy {
     CaptureTime,
+    /// capture time, newest first
+    Newest,
     Name,
     Rating,
     /// grouped by the main person in the photo
@@ -241,11 +247,13 @@ pub struct Filter {
     pub person: Option<(usize, Option<String>)>,
     /// only photos with this keyword or category
     pub keyword: Option<String>,
+    /// only photos taken on this day ("YYYY-MM-DD") or in this month ("YYYY-MM") or year ("YYYY")
+    pub date: Option<String>,
 }
 
 impl Default for Filter {
     fn default() -> Self {
-        Filter { flag: FlagFilter::All, min_rating: 0, label: None, folder: None, text: String::new(), edited_only: false, bucket: Bucket::All, person: None, keyword: None }
+        Filter { flag: FlagFilter::All, min_rating: 0, label: None, folder: None, text: String::new(), edited_only: false, bucket: Bucket::All, person: None, keyword: None, date: None }
     }
 }
 
@@ -276,6 +284,7 @@ impl Filter {
             && self.folder.as_ref().is_none_or(|f| e.primary.starts_with(f))
             && (!self.edited_only || e.edited)
             && self.bucket.matches(e)
+            && self.date.as_ref().is_none_or(|d| e.day().starts_with(d.as_str()))
             && self.keyword.as_ref().is_none_or(|k| e.keywords.iter().any(|x| x.eq_ignore_ascii_case(k)))
             && (self.text.is_empty() || {
                 let t = self.text.to_lowercase();
@@ -340,7 +349,7 @@ impl Library {
 
     pub fn sort(&mut self, by: SortBy) {
         match by {
-            SortBy::CaptureTime => self.entries.sort_by(|a, b| a.time_key().cmp(&b.time_key()).then_with(|| a.name.cmp(&b.name))),
+            SortBy::CaptureTime | SortBy::Newest => self.entries.sort_by(|a, b| a.time_key().cmp(&b.time_key()).then_with(|| a.name.cmp(&b.name))),
             SortBy::Name => self.entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
             SortBy::Rating => self.entries.sort_by(|a, b| b.rating.cmp(&a.rating).then_with(|| a.time_key().cmp(&b.time_key()))),
             SortBy::Person => {

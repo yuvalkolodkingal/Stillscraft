@@ -40,6 +40,7 @@ pub struct ProcessUi {
     pub scope: ProcessScope,
     pub cull: bool,
     pub categorize: bool,
+    pub content: bool,
     pub auto_edit: bool,
     pub mode: EditMode,
     pub skip_edited: bool,
@@ -49,6 +50,7 @@ pub struct ProcessUi {
     pub errors: Vec<String>,
     pub edited: usize,
     pub categorized: usize,
+    pub tagged: usize,
 }
 
 impl Default for ProcessUi {
@@ -58,6 +60,7 @@ impl Default for ProcessUi {
             scope: ProcessScope::Shown,
             cull: true,
             categorize: true,
+            content: false,
             auto_edit: true,
             mode: EditMode::Algorithmic,
             skip_edited: true,
@@ -67,6 +70,7 @@ impl Default for ProcessUi {
             errors: Vec::new(),
             edited: 0,
             categorized: 0,
+            tagged: 0,
         }
     }
 }
@@ -196,6 +200,63 @@ impl StillscraftApp {
         }
     }
 
+    /// Dates in the library panel, by month: click a day (or a month) to work on just those photos.
+    pub(super) fn dates_ui(&mut self, ui: &mut Ui) {
+        let mut days: std::collections::BTreeMap<String, usize> = Default::default();
+        for e in &self.lib.entries {
+            if self.filter.folder.as_ref().is_none_or(|f| e.primary.starts_with(f)) {
+                *days.entry(e.day()).or_default() += 1;
+            }
+        }
+        if days.is_empty() {
+            return;
+        }
+        let mut months: std::collections::BTreeMap<String, Vec<(String, usize)>> = Default::default();
+        for (d, n) in days {
+            months.entry(d.get(..7).unwrap_or("").to_string()).or_default().push((d, n));
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("DATES").small().strong());
+            if self.filter.date.is_some() && ui.small_button("all dates").clicked() {
+                self.filter.date = None;
+                self.order_dirty = true;
+            }
+        });
+        let before = self.filter.date.clone();
+        let newest = self.sort == crate::library::SortBy::Newest;
+        let mut list: Vec<_> = months.into_iter().collect();
+        if newest {
+            list.reverse();
+        }
+        for (m, mut ds) in list {
+            if newest {
+                ds.reverse();
+            }
+            let total: usize = ds.iter().map(|d| d.1).sum();
+            let title = chrono::NaiveDate::parse_from_str(&format!("{m}-01"), "%Y-%m-%d").map(|d| d.format("%B %Y").to_string()).unwrap_or(m.clone());
+            let open_now = self.filter.date.as_ref().is_some_and(|d| d.starts_with(&m));
+            egui::CollapsingHeader::new(format!("{title} ({total})")).id_salt(("month", &m)).default_open(open_now || ds.len() <= 3).show(ui, |ui| {
+                if ui.selectable_label(self.filter.date.as_deref() == Some(m.as_str()), "Whole month").clicked() {
+                    self.filter.date = Some(m.clone());
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (d, n) in &ds {
+                        let label = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").map(|x| x.format("%a %-d").to_string()).unwrap_or(d.clone());
+                        let on = self.filter.date.as_deref() == Some(d.as_str());
+                        if ui.selectable_label(on, format!("{label} ({n})")).on_hover_text(d).clicked() {
+                            self.filter.date = if on { None } else { Some(d.clone()) };
+                        }
+                    }
+                });
+            });
+        }
+        if self.filter.date != before {
+            self.order_dirty = true;
+            self.selection.clear();
+        }
+        ui.separator();
+    }
+
     /// Keyword list in the library panel: click one to show only those photos.
     pub(super) fn keyword_filter_ui(&mut self, ui: &mut Ui) {
         let all = self.lib.all_keywords();
@@ -285,6 +346,10 @@ impl StillscraftApp {
                     .on_hover_text("Smart cull with the settings in the library panel: best of each group, highlights, rejects blurry, closed-eye and duplicate frames");
                 ui.checkbox(&mut self.process.categorize, "Categorize")
                     .on_hover_text("Adds category keywords: People, Portrait, Group, Landscape, Nature, Sunset, Night, Astro, Indoor, Monochrome, Close-up");
+                let ready = self.ai.settings.edit_ready();
+                ui.add_enabled(ready, egui::Checkbox::new(&mut self.process.content, format!("Content tags with AI ({})", self.ai.settings.label())))
+                    .on_hover_text("Keywords for what is in each photo (dog, beach, night sky…). Searchable, and written to XMP.")
+                    .on_disabled_hover_text("Add an AI key in AI cull settings");
                 ui.checkbox(&mut self.process.auto_edit, "Auto edit every photo");
                 ui.add_enabled_ui(self.process.auto_edit, |ui| {
                     ui.horizontal(|ui| {
@@ -330,7 +395,7 @@ impl StillscraftApp {
                 }
             } else {
                 ui.horizontal(|ui| {
-                    let any = self.process.cull || self.process.categorize || self.process.auto_edit || self.process.organize;
+                    let any = self.process.cull || self.process.categorize || self.process.content || self.process.auto_edit || self.process.organize;
                     if ui.add_enabled(any && !ids.is_empty(), egui::Button::new(RichText::new(format!("Process {} photos", ids.len())).strong())).clicked() {
                         self.start_process(ctx, ids.clone());
                     }
@@ -356,6 +421,7 @@ impl StillscraftApp {
         self.process.errors.clear();
         self.process.edited = 0;
         self.process.categorized = 0;
+        self.process.tagged = 0;
         self.process.ids = ids.clone();
         if self.process.cull {
             // cull runs on what is shown; narrow it to the chosen photos for the moment
@@ -363,16 +429,17 @@ impl StillscraftApp {
             self.smart_cull();
             self.order = order;
         }
-        if !self.process.categorize && !self.process.auto_edit {
+        let content = self.process.content && self.ai.settings.edit_ready();
+        if !self.process.categorize && !self.process.auto_edit && !content {
             self.finish_process();
             return;
         }
         let jobs: Vec<process::Job> = ids
             .iter()
             .filter_map(|id| self.lib.get(*id))
-            .map(|e| process::Job::from_entry(e, self.process.categorize, self.process.auto_edit))
+            .map(|e| process::Job::from_entry(e, self.process.categorize, self.process.auto_edit, content))
             .collect();
-        let ai = (self.process.mode == EditMode::Ai).then(|| self.ai.settings.clone());
+        let ai = (content || (self.process.auto_edit && self.process.mode == EditMode::Ai)).then(|| self.ai.settings.clone());
         let c = ctx.clone();
         self.process.run = Some(process::spawn(jobs, self.process.mode, self.process.skip_edited, ai, move || c.request_repaint()));
     }
@@ -395,6 +462,31 @@ impl StillscraftApp {
                         }
                     }
                     self.process.categorized += 1;
+                }
+                process::Msg::Content(id, tags) => {
+                    let Some(e) = self.lib.get_mut(id) else { continue };
+                    // replace the content tags from an earlier run, keep the user's own keywords
+                    let primary = e.primary.clone();
+                    let old: Vec<String> = crate::sidecar::Sidecar::load(&primary)
+                        .ok()
+                        .and_then(|sc| sc.doc.get("content_tags").and_then(|v| serde_json::from_value(v.clone()).ok()))
+                        .unwrap_or_default();
+                    let mut kw: Vec<String> = e.keywords.iter().filter(|k| !old.contains(k)).cloned().collect();
+                    for t in &tags {
+                        if !kw.iter().any(|k| k.eq_ignore_ascii_case(t)) {
+                            kw.push(t.clone());
+                        }
+                    }
+                    e.keywords = kw;
+                    let e = e.clone();
+                    if let Err(err) = crate::library::write_state(&e) {
+                        self.process.errors.push(format!("{}: {err}", e.name));
+                    }
+                    if let Ok(mut sc) = crate::sidecar::Sidecar::load(&primary) {
+                        sc.doc.insert("content_tags".into(), serde_json::json!(tags));
+                        let _ = sc.save(&primary);
+                    }
+                    self.process.tagged += 1;
                 }
                 process::Msg::Edited(id, edited) => {
                     self.mark_edited(id, edited);
@@ -427,6 +519,9 @@ impl StillscraftApp {
         let mut parts = Vec::new();
         if self.process.categorize {
             parts.push(format!("{} categorized", self.process.categorized));
+        }
+        if self.process.tagged > 0 {
+            parts.push(format!("{} tagged", self.process.tagged));
         }
         if self.process.auto_edit {
             parts.push(format!("{} auto edited", self.process.edited));

@@ -41,6 +41,8 @@ struct Persist {
     export: Option<ExportPersist>,
     #[serde(default)]
     no_xmp: bool,
+    #[serde(default)]
+    newest_first: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -183,7 +185,7 @@ impl StillscraftApp {
             selection: BTreeSet::new(),
             anchor: None,
             filter: Filter::default(),
-            sort: SortBy::CaptureTime,
+            sort: if persist.newest_first { SortBy::Newest } else { SortBy::CaptureTime },
             thumb_size: if persist.thumb_size > 60.0 { persist.thumb_size } else { 170.0 },
             auto_advance: persist.auto_advance,
             thumbs: HashMap::new(),
@@ -387,6 +389,9 @@ impl StillscraftApp {
     fn rebuild_order(&mut self) {
         let old = std::mem::take(&mut self.order);
         self.order = self.lib.entries.iter().filter(|e| self.filter.matches_with(e, &self.lib.people)).map(|e| e.id).collect();
+        if self.sort == SortBy::Newest {
+            self.order.reverse();
+        }
         self.order_dirty = false;
         let set: HashSet<usize> = self.order.iter().copied().collect();
         self.selection.retain(|id| set.contains(id));
@@ -800,6 +805,7 @@ impl eframe::App for StillscraftApp {
                 template: s.template.clone(),
                 metadata: s.metadata,
             }),
+            newest_first: self.sort == SortBy::Newest,
             no_xmp: !crate::library::WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed),
         };
         eframe::set_value(storage, eframe::APP_KEY, &p);

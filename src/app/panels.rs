@@ -35,13 +35,14 @@ impl StillscraftApp {
             ui.separator();
             egui::ComboBox::from_id_salt("sort")
                 .selected_text(match self.sort {
-                    SortBy::CaptureTime => "Capture time",
+                    SortBy::CaptureTime => "Date, oldest first",
+                    SortBy::Newest => "Date, newest first",
                     SortBy::Name => "File name",
                     SortBy::Rating => "Rating",
                     SortBy::Person => "People",
                 })
                 .show_ui(ui, |ui| {
-                    for (s, n) in [(SortBy::CaptureTime, "Capture time"), (SortBy::Name, "File name"), (SortBy::Rating, "Rating"), (SortBy::Person, "People")] {
+                    for (s, n) in [(SortBy::CaptureTime, "Date, oldest first"), (SortBy::Newest, "Date, newest first"), (SortBy::Name, "File name"), (SortBy::Rating, "Rating"), (SortBy::Person, "People")] {
                         if ui.selectable_value(&mut self.sort, s, n).clicked() {
                             self.lib.sort(self.sort);
                             self.order_dirty = true;
@@ -184,6 +185,7 @@ impl StillscraftApp {
             self.order_dirty = true;
         }
         ui.separator();
+        self.dates_ui(ui);
         self.keyword_filter_ui(ui);
         ui.label(RichText::new("BUCKETS").small().strong());
         let before_b = self.filter.bucket;

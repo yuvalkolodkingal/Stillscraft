@@ -23,18 +23,20 @@ pub struct Job {
     pub preview: PathBuf,
     pub categorize: bool,
     pub auto_edit: bool,
+    pub content: bool,
     pub faces: Vec<crate::faces::Face>,
     pub meta: Option<crate::meta::Meta>,
 }
 
 impl Job {
-    pub fn from_entry(e: &Entry, categorize: bool, auto_edit: bool) -> Job {
+    pub fn from_entry(e: &Entry, categorize: bool, auto_edit: bool, content: bool) -> Job {
         Job {
             id: e.id,
             primary: e.primary.clone(),
             preview: e.preview_source().to_path_buf(),
             categorize,
             auto_edit,
+            content,
             faces: e.metrics.as_ref().map(|m| m.faces.clone()).unwrap_or_default(),
             meta: e.meta.clone(),
         }
@@ -43,6 +45,7 @@ impl Job {
 
 pub enum Msg {
     Categories(usize, Vec<String>),
+    Content(usize, Vec<String>),
     Edited(usize, bool),
     Failed(String),
     Done,
@@ -71,9 +74,9 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
     let (tx, rx) = unbounded();
     let progress = Arc::new(Mutex::new(Progress { done: 0, total: jobs.len(), stopped: None }));
     let cancel = Arc::new(AtomicBool::new(false));
-    let threads = match mode {
-        EditMode::Ai => ai.as_ref().map(|s| s.parallel.max(1)).unwrap_or(1),
-        EditMode::Algorithmic => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).clamp(1, 6),
+    let threads = match (mode, &ai) {
+        (EditMode::Ai, _) | (_, Some(_)) => ai.as_ref().map(|s| s.parallel.max(1)).unwrap_or(1),
+        (EditMode::Algorithmic, None) => std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).clamp(1, 6),
     };
     let queue = Arc::new(Mutex::new(jobs));
     let repaint = Arc::new(repaint);
@@ -111,6 +114,11 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
     if job.categorize {
         let pv = crate::formats::load_preview(&job.preview, 384, false)?;
         let _ = tx.send(Msg::Categories(job.id, categorize(&pv.img, &job.faces, job.meta.as_ref())));
+    }
+    if job.content {
+        let s = ai.ok_or_else(|| anyhow::anyhow!("add an AI key in AI cull settings first"))?;
+        let jpeg = crate::ai_cull::upload_jpeg(&job.preview, 768)?;
+        let _ = tx.send(Msg::Content(job.id, crate::ai_cull::content_tags(s, &jpeg)?));
     }
     if job.auto_edit {
         let mut sc = crate::sidecar::Sidecar::load(&job.primary)?;
