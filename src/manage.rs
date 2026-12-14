@@ -68,10 +68,10 @@ pub fn plan_rename(e: &Entry, new_stem: &str) -> anyhow::Result<Plan> {
     for f in files_of(e) {
         let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         // the companion may differ in case only (IMG_1.CR3 + img_1.jpg)
-        let rest = if name.len() >= old_stem.len() && name[..old_stem.len()].eq_ignore_ascii_case(&old_stem) {
-            name[old_stem.len()..].to_string()
-        } else {
-            continue;
+        // `get` instead of slicing: a cut inside a multi-byte letter (é, ü, emoji) used to crash the app
+        let rest = match (name.get(..old_stem.len()), name.get(old_stem.len()..)) {
+            (Some(head), Some(rest)) if head.eq_ignore_ascii_case(&old_stem) => rest.to_string(),
+            _ => continue,
         };
         let to = f.with_file_name(format!("{new_stem}{rest}"));
         if to != f {
@@ -85,11 +85,23 @@ pub fn plan_rename(e: &Entry, new_stem: &str) -> anyhow::Result<Plan> {
     Ok(Plan { id: e.id, moves })
 }
 
+/// A file appeared at the destination after the plan was made (another app, a sync client, a second
+/// move started meanwhile). Refuse instead of silently replacing it. A rename that only changes the
+/// case of the name points at the same file on Windows and macOS, so that one is let through.
+fn refuse_overwrite(from: &Path, to: &Path) -> std::io::Result<()> {
+    let case_only = from.to_string_lossy().eq_ignore_ascii_case(&to.to_string_lossy());
+    if to.exists() && !case_only {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", to.display())));
+    }
+    Ok(())
+}
+
 /// Rename, falling back to copy + delete across drives.
 fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(p) = to.parent() {
         std::fs::create_dir_all(p)?;
     }
+    refuse_overwrite(from, to)?;
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(_) if from.exists() && !to.exists() => {
@@ -106,6 +118,7 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if let Some(p) = to.parent() {
         std::fs::create_dir_all(p)?;
     }
+    refuse_overwrite(from, to)?;
     std::fs::copy(from, to).map(|_| ())
 }
 
@@ -239,6 +252,33 @@ mod tests {
             _ => unreachable!(),
         }
         assert!(plan_rename(e, "IMG_10").is_err(), "would overwrite IMG_10.JPG");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_with_non_ascii_names_does_not_crash() {
+        let dir = std::env::temp_dir().join(format!("stillscraft-manage-u-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // "é" is two bytes: cutting "éa.jpg" at the length of "ab" lands inside it
+        let lib = lib_with(&dir, &["ab.jpg", "éa.jpg", "ab.jpg.ps.json"]);
+        for e in &lib.entries {
+            let p = plan_rename(e, "Trip ✈").unwrap();
+            assert!(!p.moves.is_empty());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn move_refuses_a_file_that_appeared_after_planning() {
+        let dir = std::env::temp_dir().join(format!("stillscraft-manage-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.jpg"), dir.join("b.jpg"));
+        std::fs::write(&a, b"mine").unwrap();
+        std::fs::write(&b, b"theirs").unwrap();
+        assert!(move_file(&a, &b).is_err());
+        assert!(copy_file(&a, &b).is_err());
+        assert_eq!(std::fs::read(&b).unwrap(), b"theirs");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

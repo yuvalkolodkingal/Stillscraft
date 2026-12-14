@@ -1,6 +1,6 @@
 //! Photo management in the app: delete to trash, move, copy, rename, new folder, show in folder.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crossbeam_channel::Receiver;
@@ -20,6 +20,14 @@ pub struct ManageUi {
     /// parent folder, name, error
     new_folder: Option<(PathBuf, String, Option<String>)>,
     busy: Option<(String, Receiver<Outcome>)>,
+    /// rating, flag, label and keywords of the photos being moved, as they were when the move began
+    moving: HashMap<usize, Marks>,
+}
+
+type Marks = (u8, crate::sidecar::Flag, crate::sidecar::Label, Vec<String>);
+
+fn marks(e: &Entry) -> Marks {
+    (e.rating, e.flag, e.label, e.keywords.clone())
 }
 
 impl StillscraftApp {
@@ -53,6 +61,14 @@ impl StillscraftApp {
     }
 
     fn start_op(&mut self, label: String, op: Op) {
+        self.manage.moving.clear();
+        if let Op::Transfer { plans, copy: false } = &op {
+            for p in plans {
+                if let Some(e) = self.lib.get(p.id) {
+                    self.manage.moving.insert(p.id, marks(e));
+                }
+            }
+        }
         let (tx, rx) = crossbeam_channel::bounded(1);
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -126,6 +142,13 @@ impl StillscraftApp {
                         new_roots.push(d.to_path_buf());
                     }
                     self.relocate(p.id, &p.moves);
+                    // a rating or label changed while the files were on their way was written to the old
+                    // place and dropped: write it again at the new one
+                    if let Some(e) = self.lib.get(p.id)
+                        && self.manage.moving.get(&p.id).is_some_and(|m| *m != marks(e))
+                    {
+                        let _ = crate::library::write_state(e);
+                    }
                     self.thumbs.remove(&p.id);
                     self.failed.retain(|(i, _), _| *i != p.id);
                     self.pool.forget(p.id, JobKind::Thumb);
