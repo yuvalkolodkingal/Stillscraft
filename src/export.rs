@@ -239,18 +239,37 @@ pub fn export_one(item: &Item, seq: usize, s: &Settings) -> anyhow::Result<Vec<P
     std::fs::create_dir_all(&s.folder)?;
     let mut written = Vec::new();
     for &fmt in &s.formats {
-        let mut path = s.folder.join(format!("{base}.{}", fmt.ext()));
-        if path.exists() {
-            match s.exists {
-                Exists::Skip => continue,
-                Exists::Overwrite => {}
-                Exists::Rename => path = unique(path),
-            }
+        let wanted = s.folder.join(format!("{base}.{}", fmt.ext()));
+        if wanted.exists() && matches!(s.exists, Exists::Skip) {
+            continue;
         }
-        // write to a temp name first so a crash never leaves a half file under the real name
-        let tmp = path.with_extension(format!("{}.part", fmt.ext()));
-        encode(&out, fmt, s, exif.as_deref(), &tmp)?;
-        std::fs::rename(&tmp, &path)?;
+        // write to a temp name of this photo first, so a crash never leaves a half file under the
+        // real name and two photos exported at once never write the same temp file
+        let tmp = s.folder.join(format!(".{base}.{seq}.{}.part", fmt.ext()));
+        encode(&out, fmt, s, exif.as_deref(), &tmp).inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
+        // pick the final name and claim it in one step: with a template like {date}, two photos
+        // exported in parallel can want the same name
+        let path = {
+            static NAMING: Mutex<()> = Mutex::new(());
+            let _g = NAMING.lock().unwrap_or_else(|e| e.into_inner());
+            let mut path = wanted;
+            if path.exists() {
+                match s.exists {
+                    Exists::Skip => {
+                        let _ = std::fs::remove_file(&tmp);
+                        continue;
+                    }
+                    Exists::Overwrite => {}
+                    Exists::Rename => path = unique(path),
+                }
+            }
+            std::fs::rename(&tmp, &path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
+            path
+        };
         written.push(path);
     }
     Ok(written)
@@ -263,7 +282,19 @@ pub fn spawn(items: Vec<Item>, s: Settings, progress: Arc<Mutex<Progress>>, canc
         *p = Progress { total: items.len(), ..Default::default() };
     }
     std::thread::spawn(move || {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("export pool");
+        // whatever happens below, the export window must learn that the run is over
+        struct Finish<'a, F: Fn()>(&'a Arc<Mutex<Progress>>, &'a F);
+        impl<F: Fn()> Drop for Finish<'_, F> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap_or_else(|e| e.into_inner()).finished = true;
+                (self.1)();
+            }
+        }
+        let _finish = Finish(&progress, &repaint);
+        let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(2).build() else {
+            progress.lock().unwrap_or_else(|e| e.into_inner()).errors.push("could not start the export threads".into());
+            return;
+        };
         pool.scope(|scope| {
             for (i, item) in items.iter().enumerate() {
                 let progress = progress.clone();
@@ -274,7 +305,10 @@ pub fn spawn(items: Vec<Item>, s: Settings, progress: Arc<Mutex<Progress>>, canc
                     if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    let r = export_one(item, i + 1, s);
+                    // one photo that crashes the decoder must not take the whole export down
+                    // (a panic here would also leave the export window stuck on "running")
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| export_one(item, i + 1, s)))
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
                     let mut p = progress.lock().unwrap_or_else(|e| e.into_inner());
                     p.done += 1;
                     match r {
@@ -286,8 +320,6 @@ pub fn spawn(items: Vec<Item>, s: Settings, progress: Arc<Mutex<Progress>>, canc
                 });
             }
         });
-        progress.lock().unwrap_or_else(|e| e.into_inner()).finished = true;
-        repaint();
     });
 }
 
