@@ -94,6 +94,12 @@ impl StillscraftApp {
             self.toast("Add an API key first");
             return;
         }
+        // bursts are worked out a moment after photos load; before that every photo still has the
+        // same burst number, and unrelated photos would be sent (and judged) as one burst
+        if self.regroup_pending {
+            self.lib.regroup();
+            self.regroup_pending = false;
+        }
         let ids = self.ai_ids();
         if ids.is_empty() {
             self.toast("No photos to send (try another scope, or untick “skip judged”)");
