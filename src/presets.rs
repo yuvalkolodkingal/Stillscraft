@@ -82,19 +82,14 @@ pub fn builtin() -> Vec<Preset> {
 }
 
 pub fn load_user() -> Vec<Preset> {
-    let Ok(bytes) = std::fs::read(path()) else { return Vec::new() };
-    let stored: Vec<Stored> = serde_json::from_slice(&bytes).unwrap_or_default();
+    // one damaged file used to come back as "no presets", and the next save then erased them all
+    let stored: Vec<Stored> = crate::userdata::load(&path());
     stored.into_iter().map(|s| Preset { name: s.name, edits: Edits::from_stack(&s.stack).0, builtin: false }).collect()
 }
 
 fn save_user(list: &[Preset]) -> anyhow::Result<()> {
     let stored: Vec<Stored> = list.iter().filter(|p| !p.builtin).map(|p| Stored { name: p.name.clone(), stack: p.edits.to_stack(&[]) }).collect();
-    let p = path();
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    std::fs::write(p, serde_json::to_vec_pretty(&stored)?)?;
-    Ok(())
+    crate::userdata::save(&path(), &stored)
 }
 
 /// Save the look of `edits` under `name` (replacing a preset of the same name).
