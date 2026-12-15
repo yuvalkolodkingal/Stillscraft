@@ -760,10 +760,13 @@ impl Develop {
                 self.start_auto(&ctx);
             }
             let can = self.style.is_some() || crate::editmodel::guesser().is_some();
-            let who = self.style.as_ref().map(|s| format!("“{}”", s.2)).unwrap_or_else(|| "the expert model".into());
+            let (label, hover) = match &self.style {
+                Some(s) => ("My style", format!("Stillscraft's own model: a first guess from professional retouchers' edits, pulled towards your profile “{}”, then small variations are rendered and the best-looking one is kept", s.2)),
+                None => ("Pro edit", "Stillscraft's own model, learned from edits by professional retouchers (MIT-Adobe FiveK and PPR10K): a first guess, then small variations are rendered and the best-looking one is kept. Train a profile in My style to make it edit like you.".to_string()),
+            };
             if ui
-                .add_enabled(!busy && can, egui::Button::new("My style"))
-                .on_hover_text(format!("Stillscraft's own model: a first guess, pulled towards {who}, then small variations are rendered and the best-looking one is kept"))
+                .add_enabled(!busy && can, egui::Button::new(label))
+                .on_hover_text(hover)
                 .on_disabled_hover_text("Train a profile in My style (library panel) first")
                 .clicked()
             {

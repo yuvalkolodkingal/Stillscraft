@@ -17,7 +17,7 @@
 //!
 //! `S` is fast, balanced or best (default: the size the speed test picks).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::brain::{Choice, Size};
 
@@ -134,6 +134,7 @@ pub fn run(args: &[String]) -> Option<i32> {
             Ok(())
         })(),
         "--dataset" => dataset(rest),
+        "--embed" => embed_list(rest),
         "--try-auto" => (|| {
             // stillscraft --try-auto PHOTO [PROFILE]: print what each auto edit would set
             let photo = PathBuf::from(rest.first().ok_or_else(|| anyhow::anyhow!("give a photo"))?);
@@ -180,6 +181,74 @@ struct ExpertLine {
     sliders: [f32; 10],
     #[serde(default)]
     unknown: Vec<String>,
+    /// the photo to start from, relative to the image folder (default `<name>.dng`)
+    #[serde(default)]
+    file: Option<String>,
+    /// the retoucher's finished photo: temperature and tint listed as unknown are worked out
+    /// from its colour (for edits where the as-shot white balance is not known)
+    #[serde(default)]
+    target: Option<String>,
+}
+
+/// Temperature and tint that make `render` match the colour of `target` (both sRGB, any size):
+/// compares the average colour of mid-tone pixels, coarse grid then fine.
+fn fit_white_balance(target: &image::RgbImage, render: &dyn Fn(f32, f32) -> image::RgbImage) -> (f32, f32) {
+    // compare the same pixels in both: those that are near grey and mid-tone in the finished photo,
+    // so a retoucher's changes to skin or sky colour are not mistaken for white balance
+    let ratios = |p: &image::Rgb<u8>| {
+        let [r, g, b] = p.0.map(|v| v as f32 + 1.0);
+        ((r + 2.0 * g + b) / 4.0, (r / g).ln(), (b / g).ln())
+    };
+    let mut pick: Vec<(u32, u32)> = Vec::new();
+    for (x, y, p) in target.enumerate_pixels() {
+        let (l, a, b) = ratios(p);
+        if (40.0..215.0).contains(&l) && a.abs() < 0.12 && b.abs() < 0.12 {
+            pick.push((x, y));
+        }
+    }
+    if pick.len() < (target.width() * target.height() / 40) as usize {
+        // hardly anything grey: fall back to every mid-tone pixel
+        pick = target.enumerate_pixels().filter(|(_, _, p)| (40.0..215.0).contains(&ratios(p).0)).map(|(x, y, _)| (x, y)).collect();
+    }
+    let cast = |img: &image::RgbImage| {
+        let (mut sa, mut sb) = (0f32, 0f32);
+        for &(x, y) in &pick {
+            let (_, a, b) = ratios(img.get_pixel(x, y));
+            sa += a;
+            sb += b;
+        }
+        let n = pick.len().max(1) as f32;
+        (sa / n, sb / n)
+    };
+    let want = cast(target);
+    let err = |t: f32, i: f32| {
+        let r = image::imageops::resize(&render(t, i), target.width(), target.height(), image::imageops::FilterType::Triangle);
+        let c = cast(&r);
+        (c.0 - want.0).powi(2) + (c.1 - want.1).powi(2)
+    };
+    let mut best = (0f32, 0f32, err(0.0, 0.0));
+    // walk downhill at each step size until no neighbour is better (the answer can be anywhere in ±100)
+    for step in [16f32, 6.0, 2.0] {
+        loop {
+            let (t0, i0, e0) = best;
+            for dt in -1..=1 {
+                for di in -1..=1 {
+                    let (t, i) = ((t0 + dt as f32 * step).clamp(-100.0, 100.0), (i0 + di as f32 * step).clamp(-100.0, 100.0));
+                    if (t, i) == (t0, i0) {
+                        continue;
+                    }
+                    let e = err(t, i);
+                    if e < best.2 {
+                        best = (t, i, e);
+                    }
+                }
+            }
+            if best.2 >= e0 {
+                break;
+            }
+        }
+    }
+    (best.0, best.1)
 }
 
 #[derive(serde::Serialize)]
@@ -199,6 +268,51 @@ struct PhotoLine {
     neutral: Vec<f32>,
     experts: Vec<Version>,
     negs: Vec<Version>,
+}
+
+/// `--embed LIST.txt OUT.jsonl [--size S]`: fingerprint + tone summary of each image listed (one path
+/// per line), exactly as the app computes them. Resumes: images already in OUT are skipped.
+fn embed_list(rest: &[String]) -> anyhow::Result<()> {
+    use rayon::prelude::*;
+    use std::io::Write;
+    anyhow::ensure!(rest.len() >= 2, "usage: --embed LIST.txt OUT.jsonl [--size fast|balanced|best]");
+    let size = match rest.iter().position(|a| a == "--size") {
+        Some(i) => rest.get(i + 1).and_then(|s| size_arg(s)).ok_or_else(|| anyhow::anyhow!("bad size"))?,
+        None => Size::Best,
+    };
+    let l = crate::brain::load(size)?;
+    let out = PathBuf::from(&rest[1]);
+    let done: std::collections::HashSet<String> = std::fs::read_to_string(&out)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?.get("path")?.as_str().map(str::to_string))
+        .collect();
+    let todo: Vec<String> = std::fs::read_to_string(&rest[0])?.lines().map(str::trim).filter(|l| !l.is_empty() && !done.contains(*l)).map(str::to_string).collect();
+    eprintln!("{} images to fingerprint with {} ({} already done)", todo.len(), l.manifest.version, done.len());
+    let file = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&out)?);
+    let n = std::sync::atomic::AtomicUsize::new(0);
+    let t0 = std::time::Instant::now();
+    todo.par_iter().for_each(|path| {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<String> {
+            let pv = crate::formats::load_preview(Path::new(path), 1024, false)?;
+            let v = l.embed(&pv.img)?;
+            let tone = crate::brain::tone(&pv.img);
+            Ok(serde_json::json!({"path": path, "fp": v.iter().map(|x| (x * 1e5).round() / 1e5).collect::<Vec<_>>(), "tone": tone.to_vec()}).to_string() + "\n")
+        }));
+        match r {
+            Ok(Ok(line)) => {
+                let _ = file.lock().unwrap_or_else(|e| e.into_inner()).write_all(line.as_bytes());
+                let k = n.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if k % 1000 == 0 {
+                    eprintln!("{k}/{} in {:.0} s", todo.len(), t0.elapsed().as_secs_f32());
+                }
+            }
+            Ok(Err(e)) => eprintln!("{path}: {e:#}"),
+            Err(_) => eprintln!("{path}: crashed"),
+        }
+    });
+    eprintln!("done: {} in {:.0} s", n.into_inner(), t0.elapsed().as_secs_f32());
+    Ok(())
 }
 
 fn dataset(rest: &[String]) -> anyhow::Result<()> {
@@ -227,7 +341,8 @@ fn dataset(rest: &[String]) -> anyhow::Result<()> {
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()?.get("name")?.as_str().map(str::to_string))
         .collect();
-    let todo: Vec<(&String, &Vec<ExpertLine>)> = by.iter().filter(|(n, _)| !done.contains(*n) && raws.join(format!("{n}.dng")).exists()).collect();
+    let source = |n: &str, ex: &[ExpertLine]| raws.join(ex.first().and_then(|e| e.file.clone()).unwrap_or_else(|| format!("{n}.dng")));
+    let todo: Vec<(&String, &Vec<ExpertLine>)> = by.iter().filter(|(n, ex)| !done.contains(*n) && source(n, ex).exists()).collect();
     eprintln!("{} photos with expert values, {} already done, {} to render now", by.len(), done.len(), todo.len());
     let file = std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&out)?);
     let count = std::sync::atomic::AtomicUsize::new(0);
@@ -238,7 +353,7 @@ fn dataset(rest: &[String]) -> anyhow::Result<()> {
         todo.par_iter().for_each(|(name, exps)| {
             // a RAW the decoder cannot handle (it panics on some sensor layouts) skips that photo only
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<PhotoLine> {
-                let (lin, is_raw) = crate::formats::load_linear(&raws.join(format!("{name}.dng")))?;
+                let (lin, is_raw) = crate::formats::load_linear(&source(name, exps))?;
                 let small = lin.downscaled(crate::editmodel::SEARCH_EDGE);
                 drop(lin);
                 let base = crate::edits::Edits::default();
@@ -261,11 +376,25 @@ fn dataset(rest: &[String]) -> anyhow::Result<()> {
                 let mut negs_v = Vec::new();
                 for ex in exps.iter() {
                     let mut s = crate::training::Sliders(ex.sliders);
-                    // a white balance we could not map stays as shot
+                    // a white balance we could not map stays as shot, or is matched to the finished photo
                     for (k, knob) in crate::auto::Knob::ALL.iter().enumerate() {
                         if ex.unknown.iter().any(|u| u == knob.name()) {
                             s.0[k] = 0.0;
                         }
+                    }
+                    if let Some(t) = &ex.target
+                        && ex.unknown.iter().any(|u| u == "Temperature" || u == "Tint")
+                    {
+                        let target = image::open(raws.join(t))?.to_rgb8();
+                        let target = image::imageops::thumbnail(&target, 256, 256);
+                        let (temp, tint) = fit_white_balance(&target, &|t, i| {
+                            let mut w = s;
+                            w.0[6] = t;
+                            w.0[7] = i;
+                            image::imageops::thumbnail(&render(&w), 256, 256)
+                        });
+                        s.0[6] = temp;
+                        s.0[7] = tint;
                     }
                     experts_v.push(Version { expert: ex.expert.clone(), sliders: s.0, feats: crate::editmodel::describe(&render(&s)), dist: 0.0 });
                     for j in 0..negs {

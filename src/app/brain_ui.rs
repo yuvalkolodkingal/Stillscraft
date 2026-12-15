@@ -74,6 +74,11 @@ impl StillscraftApp {
             .active_profile()
             .filter(|p| Some(&p.base_model) == self.brain.model_version.as_ref())
             .and_then(|p| p.cull.clone().map(|h| (Arc::new(h), p.strength)));
+        // no profile (or one without a culling layer): the general model, if there is one for this size
+        self.lib.general_cull = match (&layer, self.brain.size, &self.brain.model_version) {
+            (None, Some(size), Some(v)) => crate::editmodel::cull_general(size, v).map(|m| (m, 0.5)),
+            _ => None,
+        };
         self.lib.cull_layer = layer;
         self.regroup_pending = true;
     }
@@ -198,7 +203,7 @@ impl StillscraftApp {
         }
         if let Some(e) = self.lib.get_mut(id) {
             e.fp = Some(fp);
-            if self.lib.cull_layer.is_some() {
+            if self.lib.cull_layer.is_some() || self.lib.general_cull.is_some() {
                 self.regroup_pending = true;
             }
         }

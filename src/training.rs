@@ -12,7 +12,7 @@
 //!   of its burst, because choosing between near-identical frames is what the culling model has
 //!   to learn.
 //!
-//! Only hand-made choices are recorded: smart cull, the AI cull, batch auto edit and pasted
+//! Only hand-made choices are recorded: smart cull, the old AI cull, batch auto edit and pasted
 //! settings never write here. Later lines win over earlier lines for the same photo.
 
 use std::collections::{BTreeMap, HashMap, HashSet};

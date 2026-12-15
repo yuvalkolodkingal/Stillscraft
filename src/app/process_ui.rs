@@ -454,10 +454,11 @@ impl StillscraftApp {
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
                         ui.radio_value(&mut self.process.mode, EditMode::Algorithmic, "Algorithmic");
-                        let style = self.brain.active_profile().is_some_and(|p| p.edit.is_some()) || crate::editmodel::guesser().is_some();
-                        ui.add_enabled(style, egui::RadioButton::new(self.process.mode == EditMode::Model, "My style"))
-                            .on_hover_text("Stillscraft's own model with your active profile (set in My style)")
-                            .on_disabled_hover_text("Train a profile in My style first")
+                        let mine = self.brain.active_profile().is_some_and(|p| p.edit.is_some());
+                        let style = mine || crate::editmodel::guesser().is_some();
+                        ui.add_enabled(style, egui::RadioButton::new(self.process.mode == EditMode::Model, if mine { "My style" } else { "Pro edit" }))
+                            .on_hover_text(if mine { "Stillscraft's own model with your active profile (set in My style)" } else { "Stillscraft's own model, learned from professional retouchers' edits" })
+                            .on_disabled_hover_text("Install the edit models or train a profile in My style first")
                             .clicked()
                             .then(|| self.process.mode = EditMode::Model);
                     });

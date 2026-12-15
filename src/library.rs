@@ -317,6 +317,8 @@ pub struct Library {
     pub style: crate::cull::Style,
     /// Your personal culling layer and how strongly it counts (0..1), when a profile is active.
     pub cull_layer: Option<(std::sync::Arc<crate::profiles::CullHead>, f32)>,
+    /// with no profile: the general culling model (photographers' ratings) and how much it counts
+    pub general_cull: Option<(std::sync::Arc<crate::editmodel::Mlp>, f32)>,
     pub people: Vec<crate::people::Person>,
     pub people_db: crate::people::PeopleDb,
 }
@@ -419,7 +421,30 @@ impl Library {
                     Some((1.0 - s) * formula + s * 100.0 * p)
                 })
             }
-            None => crate::cull::assess(&metrics, &times, &self.style),
+            None => match &self.general_cull {
+                // photographers' rating, as a percentile among the photos with a fingerprint, blended
+                // with the hand-made score; its hard rules (blur, closed eyes) still apply
+                Some((net, strength)) => {
+                    let raw: Vec<Option<f32>> = self
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            let fp = e.fp.as_ref()?;
+                            let x: Vec<f32> = fp.v.iter().chain(fp.tone.iter()).copied().collect();
+                            net.run(&x).first().copied().filter(|v| v.is_finite())
+                        })
+                        .collect();
+                    let mut sorted: Vec<f32> = raw.iter().flatten().copied().collect();
+                    sorted.sort_by(f32::total_cmp);
+                    let pct: Vec<Option<f32>> = raw
+                        .iter()
+                        .map(|r| r.map(|v| 100.0 * sorted.partition_point(|x| *x < v) as f32 / sorted.len().saturating_sub(1).max(1) as f32))
+                        .collect();
+                    let s = *strength;
+                    crate::cull::assess_with(&metrics, &times, &|i, _m, _rel, _typical, formula| Some((1.0 - s) * formula + s * pct[i]?))
+                }
+                None => crate::cull::assess(&metrics, &times, &self.style),
+            },
         };
         let fallback = crate::cull::bursts(&times, 1000);
         for ((e, a), g) in self.entries.iter_mut().zip(assess).zip(fallback) {

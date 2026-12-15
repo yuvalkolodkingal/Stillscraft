@@ -97,6 +97,12 @@ pub fn rater() -> Option<Arc<Mlp>> {
     cached("edit-rater.json")
 }
 
+/// General culling model for a model size: how photographers rate a photo (trained on AVA), used
+/// by Smart cull when no profile is active. Only for the image model it was trained with.
+pub fn cull_general(size: Size, version: &str) -> Option<Arc<Mlp>> {
+    cached(&format!("cull-general-{}.json", size.file())).filter(|m| m.fingerprint_version == version)
+}
+
 /// The fingerprint model a guesser or rater needs (loaded once), checked against the version it
 /// was trained with.
 fn fingerprint_model(net: &Mlp) -> Option<Arc<Loaded>> {
