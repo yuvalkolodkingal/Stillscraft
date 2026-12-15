@@ -40,7 +40,6 @@ pub struct ProcessUi {
     pub scope: ProcessScope,
     pub cull: bool,
     pub categorize: bool,
-    pub content: bool,
     pub auto_edit: bool,
     pub mode: EditMode,
     pub skip_edited: bool,
@@ -50,7 +49,6 @@ pub struct ProcessUi {
     pub errors: Vec<String>,
     pub edited: usize,
     pub categorized: usize,
-    pub tagged: usize,
     /// date-folder preview, recomputed only when the photos change (it touches the disk)
     pub plan_cache: Option<(u64, usize, usize, Option<std::path::PathBuf>)>,
 }
@@ -62,7 +60,6 @@ impl Default for ProcessUi {
             scope: ProcessScope::Shown,
             cull: true,
             categorize: true,
-            content: false,
             auto_edit: true,
             mode: EditMode::Algorithmic,
             skip_edited: true,
@@ -72,7 +69,6 @@ impl Default for ProcessUi {
             errors: Vec::new(),
             edited: 0,
             categorized: 0,
-            tagged: 0,
             plan_cache: None,
         }
     }
@@ -453,20 +449,11 @@ impl StillscraftApp {
                     .on_hover_text("Smart cull with the settings in the library panel: best of each group, highlights, rejects blurry, closed-eye and duplicate frames");
                 ui.checkbox(&mut self.process.categorize, "Categorize")
                     .on_hover_text("Adds category keywords: People, Portrait, Group, Landscape, Nature, Sunset, Night, Astro, Indoor, Monochrome, Close-up");
-                let ready = self.ai.settings.edit_ready();
-                ui.add_enabled(ready, egui::Checkbox::new(&mut self.process.content, format!("Content tags with AI ({})", self.ai.settings.label())))
-                    .on_hover_text("Keywords for what is in each photo (dog, beach, night sky…). Searchable, and written to XMP.")
-                    .on_disabled_hover_text("Add an AI key in AI cull settings");
                 ui.checkbox(&mut self.process.auto_edit, "Auto edit every photo");
                 ui.add_enabled_ui(self.process.auto_edit, |ui| {
                     ui.horizontal(|ui| {
                         ui.add_space(20.0);
-                        ui.radio_value(&mut self.process.mode, EditMode::Algorithmic, "No AI");
-                        let ready = self.ai.settings.edit_ready();
-                        ui.add_enabled(ready, egui::RadioButton::new(self.process.mode == EditMode::Ai, format!("With AI ({})", self.ai.settings.label())))
-                            .on_disabled_hover_text("Add an AI key in AI cull settings")
-                            .clicked()
-                            .then(|| self.process.mode = EditMode::Ai);
+                        ui.radio_value(&mut self.process.mode, EditMode::Algorithmic, "Algorithmic");
                         let style = self.brain.active_profile().is_some_and(|p| p.edit.is_some()) || crate::editmodel::guesser().is_some();
                         ui.add_enabled(style, egui::RadioButton::new(self.process.mode == EditMode::Model, "My style"))
                             .on_hover_text("Stillscraft's own model with your active profile (set in My style)")
@@ -524,7 +511,7 @@ impl StillscraftApp {
                 }
             } else {
                 ui.horizontal(|ui| {
-                    let any = self.process.cull || self.process.categorize || self.process.content || self.process.auto_edit || self.process.organize;
+                    let any = self.process.cull || self.process.categorize || self.process.auto_edit || self.process.organize;
                     if ui.add_enabled(any && !ids.is_empty(), egui::Button::new(RichText::new(format!("Process {} photos", ids.len())).strong())).clicked() {
                         self.start_process(ctx, ids.clone());
                     }
@@ -550,7 +537,6 @@ impl StillscraftApp {
         self.process.errors.clear();
         self.process.edited = 0;
         self.process.categorized = 0;
-        self.process.tagged = 0;
         self.process.ids = ids.clone();
         if self.process.cull {
             // cull runs on what is shown; narrow it to the chosen photos for the moment
@@ -558,24 +544,22 @@ impl StillscraftApp {
             self.smart_cull();
             self.order = order;
         }
-        let content = self.process.content && self.ai.settings.edit_ready();
-        if !self.process.categorize && !self.process.auto_edit && !content {
+        if !self.process.categorize && !self.process.auto_edit {
             self.finish_process();
             return;
         }
         let jobs: Vec<process::Job> = ids
             .iter()
             .filter_map(|id| self.lib.get(*id))
-            .map(|e| process::Job::from_entry(e, self.process.categorize, self.process.auto_edit, content))
+            .map(|e| process::Job::from_entry(e, self.process.categorize, self.process.auto_edit))
             .collect();
-        let ai = (content || (self.process.auto_edit && self.process.mode == EditMode::Ai)).then(|| self.ai.settings.clone());
         let c = ctx.clone();
         let style = self
             .brain
             .active_profile()
             .filter(|p| Some(&p.base_model) == self.brain.model_version.as_ref())
             .and_then(|p| Some((std::sync::Arc::new(p.edit.clone()?), p.strength, p.name.clone())));
-        self.process.run = Some(process::spawn(jobs, self.process.mode, self.process.skip_edited, ai, style, move || c.request_repaint()));
+        self.process.run = Some(process::spawn(jobs, self.process.mode, self.process.skip_edited, style, move || c.request_repaint()));
     }
 
     pub(super) fn poll_process(&mut self) {
@@ -596,30 +580,6 @@ impl StillscraftApp {
                         }
                     }
                     self.process.categorized += 1;
-                }
-                process::Msg::Content(id, tags) => {
-                    let Some(e) = self.lib.get_mut(id) else { continue };
-                    // replace the content tags from an earlier run, keep the user's own keywords
-                    let primary = e.primary.clone();
-                    let old: Vec<String> = crate::sidecar::Sidecar::load(&primary)
-                        .ok()
-                        .and_then(|sc| sc.doc.get("content_tags").and_then(|v| serde_json::from_value(v.clone()).ok()))
-                        .unwrap_or_default();
-                    let mut kw: Vec<String> = e.keywords.iter().filter(|k| !old.contains(k)).cloned().collect();
-                    for t in &tags {
-                        if !kw.iter().any(|k| k.eq_ignore_ascii_case(t)) {
-                            kw.push(t.clone());
-                        }
-                    }
-                    e.keywords = kw;
-                    let e = e.clone();
-                    if let Err(err) = crate::library::write_state(&e) {
-                        self.process.errors.push(format!("{}: {err}", e.name));
-                    }
-                    crate::sidecar::queue(&primary, move |sc| {
-                        sc.doc.insert("content_tags".into(), serde_json::json!(tags));
-                    });
-                    self.process.tagged += 1;
                 }
                 process::Msg::Edited(id, edited) => {
                     // an open develop session of this photo holds the old settings
@@ -657,9 +617,6 @@ impl StillscraftApp {
         let mut parts = Vec::new();
         if self.process.categorize {
             parts.push(format!("{} categorized", self.process.categorized));
-        }
-        if self.process.tagged > 0 {
-            parts.push(format!("{} tagged", self.process.tagged));
         }
         if self.process.auto_edit {
             parts.push(format!("{} auto edited", self.process.edited));

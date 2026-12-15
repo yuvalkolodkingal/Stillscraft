@@ -23,20 +23,18 @@ pub struct Job {
     pub preview: PathBuf,
     pub categorize: bool,
     pub auto_edit: bool,
-    pub content: bool,
     pub faces: Vec<crate::faces::Face>,
     pub meta: Option<crate::meta::Meta>,
 }
 
 impl Job {
-    pub fn from_entry(e: &Entry, categorize: bool, auto_edit: bool, content: bool) -> Job {
+    pub fn from_entry(e: &Entry, categorize: bool, auto_edit: bool) -> Job {
         Job {
             id: e.id,
             primary: e.primary.clone(),
             preview: e.preview_source().to_path_buf(),
             categorize,
             auto_edit,
-            content,
             faces: e.metrics.as_ref().map(|m| m.faces.clone()).unwrap_or_default(),
             meta: e.meta.clone(),
         }
@@ -45,7 +43,6 @@ impl Job {
 
 pub enum Msg {
     Categories(usize, Vec<String>),
-    Content(usize, Vec<String>),
     Edited(usize, bool),
     Failed(String),
     Done,
@@ -67,7 +64,6 @@ pub struct Run {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EditMode {
     Algorithmic,
-    Ai,
     /// Stillscraft's own model: the expert guesser and your style (no candidate search, for speed)
     Model,
 }
@@ -75,21 +71,18 @@ pub enum EditMode {
 /// The active profile's editing layer, its strength and name.
 pub type Style = Option<(Arc<crate::profiles::EditHead>, f32, String)>;
 
-pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate::ai_cull::AiSettings>, style: Style, repaint: impl Fn() + Send + Sync + 'static) -> Run {
+pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, style: Style, repaint: impl Fn() + Send + Sync + 'static) -> Run {
     let (tx, rx) = unbounded();
     let progress = Arc::new(Mutex::new(Progress { done: 0, total: jobs.len(), stopped: None }));
     let cancel = Arc::new(AtomicBool::new(false));
-    let threads = match (mode, &ai) {
-        (EditMode::Ai, _) | (_, Some(_)) => ai.as_ref().map(|s| s.parallel.max(1)).unwrap_or(1),
-        // each full-size RAW decode takes about 0.5 GB: a few at a time is as fast and never runs out of memory
-        (EditMode::Algorithmic | EditMode::Model, None) => crate::formats::decode_slots(),
-    };
+    // each full-size RAW decode takes about 0.5 GB: a few at a time is as fast and never runs out of memory
+    let threads = crate::formats::decode_slots();
     let queue = Arc::new(Mutex::new(jobs));
     let repaint = Arc::new(repaint);
     let alive = Arc::new(std::sync::atomic::AtomicUsize::new(threads));
     for _ in 0..threads {
-        let (queue, tx, progress, cancel, ai, repaint, alive, style) =
-            (queue.clone(), tx.clone(), progress.clone(), cancel.clone(), ai.clone(), repaint.clone(), alive.clone(), style.clone());
+        let (queue, tx, progress, cancel, repaint, alive, style) =
+            (queue.clone(), tx.clone(), progress.clone(), cancel.clone(), repaint.clone(), alive.clone(), style.clone());
         std::thread::spawn(move || {
             loop {
                 if cancel.load(Ordering::Relaxed) {
@@ -97,18 +90,9 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
                 }
                 let Some(job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop() else { break };
                 // one bad photo must never take the app down
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    crate::ai_cull::with_cancel(&cancel, || one(&job, mode, skip_edited, ai.as_ref(), &style, &tx))
-                }))
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
-                // Stop pressed while the AI was waiting to retry: not a failure of this photo
-                if let Err(e) = r
-                    && !e.is::<crate::ai_cull::Cancelled>()
-                {
-                    if e.downcast_ref::<crate::ai_cull::OutOfCredits>().is_some() {
-                        cancel.store(true, Ordering::Relaxed);
-                        progress.lock().unwrap_or_else(|e| e.into_inner()).stopped = Some(format!("Stopped: out of credits ({e})"));
-                    }
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(&job, mode, skip_edited, &style, &tx)))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (details in {})", crate::crash_log_path().display())));
+                if let Err(e) = r {
                     let name = job.primary.file_name().unwrap_or_default().to_string_lossy().into_owned();
                     let _ = tx.send(Msg::Failed(format!("{name}: {e:#}")));
                 }
@@ -124,7 +108,7 @@ pub fn spawn(jobs: Vec<Job>, mode: EditMode, skip_edited: bool, ai: Option<crate
     Run { rx, progress, cancel }
 }
 
-fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull::AiSettings>, style: &Style, tx: &Sender<Msg>) -> anyhow::Result<()> {
+fn one(job: &Job, mode: EditMode, skip_edited: bool, style: &Style, tx: &Sender<Msg>) -> anyhow::Result<()> {
     // Auto edit first and on its own: the keyword messages below make the UI thread write the
     // sidecar, so nothing here may hold an older copy of it while that happens.
     if job.auto_edit {
@@ -141,19 +125,6 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
                     let st = style.as_ref().map(|(h, s, n)| (h.as_ref(), *s, n.as_str()));
                     crate::editmodel::auto_edit(&small, is_raw, &base, &job.preview, st, false)?.0
                 }
-                EditMode::Ai => {
-                    let s = ai.ok_or_else(|| anyhow::anyhow!("add an AI key in AI cull settings first"))?;
-                    let mut neutral = base.clone();
-                    for k in crate::auto::Knob::ALL {
-                        *k.get(&mut neutral) = 0.0;
-                    }
-                    let geo = crate::pipeline::apply_geometry(&small, &neutral);
-                    let img = crate::pipeline::to_rgb8(&crate::pipeline::render(&geo, is_raw, &neutral, &crate::pipeline::AiMasks::default()));
-                    let mut jpeg = Vec::new();
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut jpeg), 88).encode_image(&img)?;
-                    let dirs = crate::ai_cull::edit_directions(s, &jpeg)?;
-                    crate::auto::guided(&small, is_raw, &base, &dirs)
-                }
             };
             // read the sidecar again right before writing, so nothing written meanwhile is lost
             crate::sidecar::update(&job.primary, |sc| {
@@ -166,11 +137,6 @@ fn one(job: &Job, mode: EditMode, skip_edited: bool, ai: Option<&crate::ai_cull:
     if job.categorize {
         let pv = crate::formats::load_preview(&job.preview, 384, false)?;
         let _ = tx.send(Msg::Categories(job.id, categorize(&pv.img, &job.faces, job.meta.as_ref())));
-    }
-    if job.content {
-        let s = ai.ok_or_else(|| anyhow::anyhow!("add an AI key in AI cull settings first"))?;
-        let jpeg = crate::ai_cull::upload_jpeg(&job.preview, 768)?;
-        let _ = tx.send(Msg::Content(job.id, crate::ai_cull::content_tags(s, &jpeg)?));
     }
     Ok(())
 }

@@ -33,8 +33,6 @@ pub struct Entry {
     pub metrics: Option<Metrics>,
     pub burst: usize,
     pub suggestion: Option<crate::cull::Suggestion>,
-    /// Verdict from the AI cull, if it has been run on this photo.
-    pub ai: Option<crate::ai_cull::Verdict>,
     /// Smart cull assessment (score, group, problems).
     pub assess: Option<crate::cull::Assessment>,
     /// People in this photo (ids into `Library::people`).
@@ -154,7 +152,6 @@ pub fn build_entries(files: Vec<PathBuf>, first_id: usize) -> Vec<Entry> {
                 metrics: None,
                 burst: 0,
                 suggestion: None,
-                ai: crate::ai_cull::read_stored(&sc),
                 assess: None,
                 people: Vec::new(),
                 keywords: sc.tags(),

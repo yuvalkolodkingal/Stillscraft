@@ -77,7 +77,7 @@ impl Sliders {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Suggestion {
-    /// `algorithmic`, `jev` or `model`
+    /// `algorithmic` or `model` (older records may say `jev`)
     pub mode: String,
     pub sliders: Sliders,
 }

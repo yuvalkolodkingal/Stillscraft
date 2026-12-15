@@ -241,8 +241,6 @@ pub struct Develop {
     small: Option<Arc<RgbF>>,
     auto_rx: Option<Receiver<Result<(Edits, String), String>>>,
     auto_note: Option<String>,
-    /// AI settings from the app (for Auto with Jev)
-    pub ai_settings: Option<crate::ai_cull::AiSettings>,
     /// the active profile's editing layer, its strength and name (for Auto in my style)
     pub style: Option<(std::sync::Arc<crate::profiles::EditHead>, f32, String)>,
     hsl_tab: usize,
@@ -317,7 +315,6 @@ impl Develop {
             small: None,
             auto_rx: None,
             auto_note: None,
-            ai_settings: None,
             style: None,
             hsl_tab: 0,
             presets: crate::presets::all(),
@@ -490,7 +487,7 @@ impl Develop {
             self.status = None;
             match r {
                 Ok((e, note)) => {
-                    let mode = if note.starts_with("Auto: algorithmic") { "algorithmic" } else if note.starts_with("Stillscraft model") { "model" } else { "jev" };
+                    let mode = if note.starts_with("Stillscraft model") { "model" } else { "algorithmic" };
                     self.auto_used = Some(crate::training::Suggestion { mode: mode.into(), sliders: crate::training::Sliders::of(&e) });
                     self.checkpoint();
                     self.edits = e;
@@ -582,43 +579,18 @@ impl Develop {
         });
     }
 
-    /// Run auto edit in the background; `with_jev` asks Jev which way to move each setting.
-    fn start_auto(&mut self, ctx: &egui::Context, with_jev: bool) {
+    /// Run the algorithmic auto edit in the background.
+    fn start_auto(&mut self, ctx: &egui::Context) {
         let Some(small) = self.small.clone() else { return };
         let (tx, rx) = unbounded();
         self.auto_rx = Some(rx);
         self.auto_note = None;
-        self.status = Some(if with_jev { "Asking the AI how to edit…".into() } else { "Auto editing…".into() });
+        self.status = Some("Auto editing…".into());
         let base = self.edits.clone();
         let is_raw = self.is_raw;
-        let settings = self.ai_settings.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = (|| -> Result<(Edits, String), String> {
-                if !with_jev {
-                    return Ok((crate::auto::algorithmic(&small, is_raw, &base), "Auto: algorithmic".into()));
-                }
-                let s = settings.ok_or("Add an AI key in AI cull settings first")?;
-                // show Jev the photo with tone and colour reset, so its answers are about the photo
-                let mut neutral = base.clone();
-                for k in crate::auto::Knob::ALL {
-                    *k.get(&mut neutral) = 0.0;
-                }
-                let geo = pipeline::apply_geometry(&small, &neutral);
-                let img = pipeline::to_rgb8(&pipeline::render(&geo, is_raw, &neutral, &AiMasks::default()));
-                let mut jpeg = Vec::new();
-                image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut jpeg), 88).encode_image(&img).map_err(|e| e.to_string())?;
-                let who = s.label();
-                let dirs = crate::ai_cull::edit_directions(&s, &jpeg).map_err(|e| format!("{who}: {e:#}"))?;
-                let note = dirs
-                    .iter()
-                    .filter(|d| d.1 != crate::auto::Dir::Keep)
-                    .map(|(k, d, c)| format!("{} {} ({:.0}%)", k.name(), if *d == crate::auto::Dir::Up { "up" } else { "down" }, c * 100.0))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let note = if note.is_empty() { format!("{who}: keep everything as it is") } else { format!("{who}: {note}") };
-                Ok((crate::auto::guided(&small, is_raw, &base, &dirs), note))
-            })();
+            let r: Result<(Edits, String), String> = Ok((crate::auto::algorithmic(&small, is_raw, &base), "Auto: algorithmic".into()));
             let _ = tx.send(r);
             ctx.request_repaint();
         });
@@ -785,18 +757,7 @@ impl Develop {
             let busy = self.auto_rx.is_some() || self.small.is_none();
             if ui.add_enabled(!busy, egui::Button::new("Auto")).on_hover_text("Algorithmic auto edit: exposure, white balance, tone and colour from measurements").clicked() {
                 let ctx = ui.ctx().clone();
-                self.start_auto(&ctx, false);
-            }
-            let ready = self.ai_settings.as_ref().is_some_and(|s| s.edit_ready());
-            let who = self.ai_settings.as_ref().map(|s| s.label()).unwrap_or_else(|| "AI".into());
-            if ui
-                .add_enabled(!busy && ready, egui::Button::new("Auto with AI"))
-                .on_hover_text(format!("{who} decides which settings to change and which way; the algorithms set the amounts. Change the AI in AI cull settings."))
-                .on_disabled_hover_text("Add an AI key (Gemini, OpenAI-compatible or Jev) in AI cull settings")
-                .clicked()
-            {
-                let ctx = ui.ctx().clone();
-                self.start_auto(&ctx, true);
+                self.start_auto(&ctx);
             }
             let can = self.style.is_some() || crate::editmodel::guesser().is_some();
             let who = self.style.as_ref().map(|s| format!("“{}”", s.2)).unwrap_or_else(|| "the expert model".into());

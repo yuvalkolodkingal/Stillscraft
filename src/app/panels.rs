@@ -305,7 +305,6 @@ impl StillscraftApp {
         self.brain_panel(ui);
         ui.separator();
         self.presets_ui(ui);
-        self.ai_panel(ui);
         ui.separator();
         let mut xmp = crate::library::WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed);
         if ui
@@ -345,12 +344,6 @@ impl StillscraftApp {
         });
         if let Some(s) = &e.suggestion {
             ui.label(RichText::new(format!("⚠ {}", s.reason)).color(Color32::from_rgb(240, 190, 60)));
-        }
-        if let Some(v) = &e.ai {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("AI: {} · {}/100", v.verdict, v.score)).color(super::ai::verdict_color(&v.verdict)).strong());
-                ui.label(RichText::new(&v.reason).weak());
-            });
         }
         if let Some(a) = &e.assess {
             ui.horizontal_wrapped(|ui| {
@@ -474,17 +467,6 @@ impl StillscraftApp {
             badges.push_str("R+J ");
         }
         p.text(pos2(rect.max.x - 6.0, foot), egui::Align2::RIGHT_TOP, badges, egui::FontId::proportional(12.0), Color32::LIGHT_GRAY);
-        if let Some(v) = &e.ai {
-            let pill = p.text(
-                pos2(rect.max.x - 10.0, rect.min.y + 10.0),
-                egui::Align2::RIGHT_TOP,
-                format!("AI {}", v.score),
-                egui::FontId::proportional(12.0),
-                Color32::BLACK,
-            );
-            p.rect_filled(pill.expand2(vec2(4.0, 1.0)), 3.0, super::ai::verdict_color(&v.verdict));
-            p.text(pill.min, egui::Align2::LEFT_TOP, format!("AI {}", v.score), egui::FontId::proportional(12.0), Color32::BLACK);
-        }
         match e.flag {
             Flag::Pick => {
                 p.text(rect.min + vec2(9.0, 8.0), egui::Align2::LEFT_TOP, "⚑", egui::FontId::proportional(18.0), Color32::from_rgb(120, 230, 120));
@@ -908,7 +890,6 @@ impl StillscraftApp {
             self.develop = Some(Develop::open(ui.ctx(), &e));
         }
         let d = self.develop.as_mut().unwrap();
-        d.ai_settings = Some(self.ai.settings.clone());
         if d.style.as_ref().map(|s| (s.1, s.2.as_str())) != self.brain.active_profile().map(|p| (p.strength, p.name.as_str())) {
             d.style = self
                 .brain

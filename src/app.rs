@@ -17,7 +17,6 @@ use crate::library::{Change, Entry, Filter, FlagFilter, Library, SortBy};
 use crate::sidecar::{Flag, Label};
 use crate::view::{Zoom, paint_image};
 
-mod ai;
 mod brain_ui;
 mod panels;
 mod manage_ui;
@@ -127,7 +126,6 @@ pub struct StillscraftApp {
     pub last_grid_cols: usize,
     /// `STILLSCRAFT_VIEW=loupe|compare|develop` opens that view once photos are loaded.
     start_view: Option<View>,
-    ai: ai::AiUi,
     brain: brain_ui::BrainUi,
     cull: CullUi,
     /// photos whose thumbnails show a person's face in the People list
@@ -258,7 +256,6 @@ impl StillscraftApp {
                 Ok("develop") => Some(View::Develop),
                 _ => None,
             },
-            ai: ai::AiUi::default(),
             brain: brain_ui::BrainUi { persist: persist.brain.clone(), ..Default::default() },
             cull: CullUi { selectivity: 0.5, use_target: false, target: 50 },
             people_covers: HashSet::new(),
@@ -984,7 +981,6 @@ impl eframe::App for StillscraftApp {
         let ctx = ui.ctx().clone();
         let _slow = SlowFrame(frame_start);
         self.poll(&ctx);
-        self.poll_ai();
         self.poll_process();
         self.poll_manage();
         self.keys(&ctx);
@@ -1018,7 +1014,6 @@ impl eframe::App for StillscraftApp {
         }
         self.export_window(&ctx);
         self.help_window(&ctx);
-        self.ai_settings_window(&ctx);
         self.process_window(&ctx);
         self.manage_windows(&ctx);
         self.prefetch();
@@ -1037,7 +1032,7 @@ impl eframe::App for StillscraftApp {
                 self.toast = None;
             }
         }
-        if self.scanning > 0 || self.pool.pending_count() > 0 || self.ai.running || self.process.run.is_some() {
+        if self.scanning > 0 || self.pool.pending_count() > 0 || self.process.run.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
