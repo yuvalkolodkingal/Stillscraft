@@ -5,6 +5,8 @@
 //! stillscraft --train-profile NAME [--size S] [--folder DIR]...
 //!                                                train or refit a profile from the history
 //! stillscraft --history-stats                    what the history holds
+//! stillscraft ctl [TOOL ...]                      control Stillscraft from the command line (see control.rs)
+//! stillscraft --mcp                               the same tools as an MCP server on stdin/stdout
 //! stillscraft --dataset EXPERTS.jsonl RAW_DIR OUT.jsonl [--size S] [--negs N]
 //!                                                render training data for the edit guesser and rater
 //! ```
@@ -135,6 +137,8 @@ pub fn run(args: &[String]) -> Option<i32> {
         })(),
         "--dataset" => dataset(rest),
         "--embed" => embed_list(rest),
+        "ctl" => crate::control::ctl(rest),
+        "--mcp" => crate::control::mcp(),
         "--eval-edit" => eval_edit(rest),
         "--rate" => (|| {
             // stillscraft --rate [--size S] PHOTO...: the general culling model's score for each photo

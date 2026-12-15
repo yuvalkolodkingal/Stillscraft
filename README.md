@@ -100,6 +100,34 @@ Stillscraft can learn how *you* cull and edit. Everything runs and stays on your
 Headless helpers: `stillscraft --import-history DIR…`, `--train-profile NAME [--size fast|balanced|best]`,
 `--history-stats`, `--try-auto PHOTO [PROFILE]`, and `--dataset` (renders training data for the edit models).
 
+## Let an AI assistant run it (MCP and command line)
+
+Stillscraft has an [MCP](https://modelcontextprotocol.io) server, so an assistant like Claude can cull, rate, edit,
+export and organise your photos for you, and look at them while it works. Add it to Claude Code with
+
+```sh
+claude mcp add --scope user stillscraft -- /path/to/stillscraft --mcp
+```
+
+and ask, for example, *"cull ~/Pictures/2026-12-13 down to about 40 photos, Pro-edit the picks and export them for Instagram"*.
+
+The same tools work from the command line, with JSON output (`stillscraft ctl` lists them):
+
+```sh
+stillscraft ctl list_photos ~/Pictures/shoot --flag pick
+stillscraft ctl smart_cull ~/Pictures/shoot --keep 40 --apply false
+stillscraft ctl auto_edit ~/Pictures/shoot --mode pro --skip-edited true
+stillscraft ctl edit_photos IMG_0001.CR3 --settings '{"exposure": 0.3, "shadows": 20}'
+stillscraft ctl view_photo IMG_0001.CR3 --out look.jpg
+stillscraft ctl export_photos ~/Pictures/shoot --long-edge 2048 --folder ~/Pictures/out
+```
+
+Tools: `list_photos`, `photo_info`, `view_photo`, `set_photos` (rating, flag, label, keywords), `edit_photos`, `auto_edit`
+(pro, my_style or auto), `list_presets`, `apply_preset`, `smart_cull`, `rate_photos`, `export_photos`, `categorize`,
+`organize_folder` / `undo_organize`, `move_photos`, `trash_photos` (to the system Trash), `list_profiles`, `train_profile`
+and `import_history`. Edits are non-destructive and your own picks and rejects are never changed by a cull. The tools write
+the same sidecars as the app: close the folder in the app while an assistant works on it, and open it again afterwards.
+
 ## Download
 
 Every [release](https://github.com/yuvalkolodkingal/Stillscraft/releases) has:

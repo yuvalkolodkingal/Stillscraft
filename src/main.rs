@@ -3,6 +3,7 @@
 mod app;
 mod auto;
 mod cli;
+mod control;
 mod brain;
 mod collections;
 mod cull;
