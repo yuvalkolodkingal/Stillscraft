@@ -277,8 +277,14 @@ pub fn auto_edit(small: &RgbF, is_raw: bool, base: &Edits, preview: &Path, style
     });
     let mut start = algo;
     if let (Some(g), Some((fp, tone))) = (&g, &neutral_fp) {
-        start = guess(g, fp, tone, None);
-        note.push("guesser".to_string());
+        // portraits are edited like the portrait retouchers (PPR10K), everything else like FiveK
+        let portrait = g.styles.iter().position(|s| s == "ppr10k").filter(|_| {
+            let mid = small.downscaled(640);
+            let img = render8(&pipeline::apply_geometry(&mid, base), is_raw, &neutral(base));
+            crate::faces::detect(&img).first().is_some_and(|f| f.area() > 0.01)
+        });
+        start = guess(g, fp, tone, portrait);
+        note.push(if portrait.is_some() { "guesser (portrait)".to_string() } else { "guesser".to_string() });
     } else {
         note.push("algorithmic base".into());
     }

@@ -135,6 +135,22 @@ pub fn run(args: &[String]) -> Option<i32> {
         })(),
         "--dataset" => dataset(rest),
         "--embed" => embed_list(rest),
+        "--eval-edit" => eval_edit(rest),
+        "--rate" => (|| {
+            // stillscraft --rate [--size S] PHOTO...: the general culling model's score for each photo
+            let (size, photos) = match rest.first().map(String::as_str) {
+                Some("--size") => (rest.get(1).and_then(|s| size_arg(s)).ok_or_else(|| anyhow::anyhow!("bad size"))?, &rest[2..]),
+                _ => (Size::Fast, rest),
+            };
+            let l = crate::brain::load(size)?;
+            let net = crate::editmodel::cull_general(size, &l.manifest.version).ok_or_else(|| anyhow::anyhow!("no cull-general-{}.json for this model", size.file()))?;
+            for p in photos {
+                let pv = crate::formats::load_preview(Path::new(p), 1024, false)?;
+                let x: Vec<f32> = l.embed(&pv.img)?.into_iter().chain(crate::brain::tone(&pv.img)).collect();
+                println!("{:>7.3}  {p}", net.run(&x)[0]);
+            }
+            Ok(())
+        })(),
         "--try-auto" => (|| {
             // stillscraft --try-auto PHOTO [PROFILE]: print what each auto edit would set
             let photo = PathBuf::from(rest.first().ok_or_else(|| anyhow::anyhow!("give a photo"))?);
@@ -312,6 +328,107 @@ fn embed_list(rest: &[String]) -> anyhow::Result<()> {
         }
     });
     eprintln!("done: {} in {:.0} s", n.into_inner(), t0.elapsed().as_secs_f32());
+    Ok(())
+}
+
+/// sRGB 8-bit -> CIELAB (D65).
+fn lab(p: &image::Rgb<u8>) -> [f32; 3] {
+    let lin = |v: u8| {
+        let c = v as f32 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let [r, g, b] = p.0.map(lin);
+    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+    let f = |t: f32| if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 };
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// Mean colour difference (CIE76 ΔE) between two renders of the same size.
+fn delta_e(a: &image::RgbImage, b: &image::RgbImage) -> f32 {
+    let n = (a.width() * a.height()).max(1) as f32;
+    a.pixels().zip(b.pixels()).map(|(p, q)| {
+        let (x, y) = (lab(p), lab(q));
+        ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2)).sqrt()
+    }).sum::<f32>() / n
+}
+
+/// `--eval-edit EXPERTS.jsonl DATASET.jsonl IMG_DIR NAMES.txt`: for held-out photos, how close each
+/// auto edit gets to the professionals' edits: share of sliders within a small step, and how different
+/// the rendered photo looks (mean ΔE against the render of the professional's settings).
+fn eval_edit(rest: &[String]) -> anyhow::Result<()> {
+    use rayon::prelude::*;
+    anyhow::ensure!(rest.len() >= 4, "usage: --eval-edit EXPERTS.jsonl DATASET.jsonl IMG_DIR NAMES.txt");
+    let dir = PathBuf::from(&rest[2]);
+    let files: std::collections::HashMap<String, String> = std::fs::read_to_string(&rest[0])?
+        .lines()
+        .filter_map(|l| serde_json::from_str::<ExpertLine>(l).ok())
+        .map(|e| (e.name.clone(), e.file.unwrap_or_else(|| format!("{}.dng", e.name))))
+        .collect();
+    let names: std::collections::HashSet<String> = std::fs::read_to_string(&rest[3])?.lines().map(str::to_string).collect();
+    let mut targets: Vec<(String, Vec<[f32; 10]>)> = Vec::new();
+    for l in std::fs::read_to_string(&rest[1])?.lines() {
+        let v: serde_json::Value = serde_json::from_str(l)?;
+        let name = v["name"].as_str().unwrap_or_default().to_string();
+        if names.contains(&name) && files.contains_key(&name) {
+            let ex: Vec<[f32; 10]> = v["experts"].as_array().into_iter().flatten().filter_map(|e| serde_json::from_value(e["sliders"].clone()).ok()).collect();
+            targets.push((name, ex));
+        }
+    }
+    eprintln!("{} held-out photos", targets.len());
+    const METHODS: [&str; 4] = ["no edit", "algorithmic Auto", "Pro edit, guess only", "Pro edit (guess + rater)"];
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(6).build()?;
+    let rows: Vec<[(f32, f32); 4]> = pool.install(|| {
+        targets
+            .par_iter()
+            .filter_map(|(name, experts)| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<[(f32, f32); 4]> {
+                    let (lin, is_raw) = crate::formats::load_linear(&dir.join(&files[name]))?;
+                    let small = lin.downscaled(crate::auto::AUTO_EDGE * 2);
+                    drop(lin);
+                    let base = crate::edits::Edits::default();
+                    let tiny = small.downscaled(crate::editmodel::SEARCH_EDGE);
+                    let render = |s: &crate::training::Sliders| {
+                        let mut e = base.clone();
+                        s.apply_to(&mut e);
+                        crate::pipeline::to_rgb8(&crate::pipeline::render(&tiny, is_raw, &e, &crate::pipeline::AiMasks::default()))
+                    };
+                    let tries = [
+                        crate::training::Sliders::default(),
+                        crate::training::Sliders::of(&crate::auto::algorithmic(&small, is_raw, &base)),
+                        crate::training::Sliders::of(&crate::editmodel::auto_edit(&small, is_raw, &base, Path::new(""), None, false)?.0),
+                        crate::training::Sliders::of(&crate::editmodel::auto_edit(&small, is_raw, &base, Path::new(""), None, true)?.0),
+                    ];
+                    let expert_imgs: Vec<image::RgbImage> = experts.iter().map(|e| render(&crate::training::Sliders(*e))).collect();
+                    let mut out = [(0f32, 0f32); 4];
+                    for (m, t) in tries.iter().enumerate() {
+                        let img = render(t);
+                        let (mut within, mut de) = (0f32, 0f32);
+                        for (e, ei) in experts.iter().zip(&expert_imgs) {
+                            let te = crate::training::Sliders(*e).scaled();
+                            let tt = t.scaled();
+                            within += (0..10).filter(|&k| (tt[k] - te[k]).abs() <= crate::profiles::small_step(k)).count() as f32 / 10.0;
+                            de += delta_e(&img, ei);
+                        }
+                        out[m] = (within / experts.len() as f32, de / experts.len() as f32);
+                    }
+                    Ok(out)
+                }))
+                .ok()?
+                .inspect_err(|e| eprintln!("{name}: {e:#}"))
+                .ok()
+            })
+            .collect()
+    });
+    println!("{} photos", rows.len());
+    for (m, label) in METHODS.iter().enumerate() {
+        let n = rows.len().max(1) as f32;
+        let w = rows.iter().map(|r| r[m].0).sum::<f32>() / n;
+        let d = rows.iter().map(|r| r[m].1).sum::<f32>() / n;
+        println!("{label:<26} sliders within a small step: {:>4.1} of 10   looks different by ΔE {d:>5.2}", w * 10.0);
+    }
     Ok(())
 }
 
