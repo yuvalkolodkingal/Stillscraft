@@ -39,7 +39,11 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 **Editing**
 - Scene-linear float pipeline: white balance, exposure, contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance, saturation.
 - Tone curve, colour mixer (hue, saturation and luminance for 8 colours), black and white with a B&W mix, colour grading of shadows and highlights.
-- Sharpening, noise reduction (luminance and colour), vignette and film grain.
+- Sharpening, vignette and film grain.
+- **Auto noise reduction**, on for every photo: Stillscraft measures the noise in each photo (per brightness, on the
+  full-size file, in about 0.1 s) and cleans it with a wavelet denoiser by as much as it finds. Clean low-ISO photos
+  are left untouched, high-ISO ones are cleaned, shadows more than highlights; edges and texture stay. The *Noise*
+  and *Color noise* sliders add more, and it can be switched off per photo.
 - Crop with aspect presets, straighten, auto straighten, rotate.
 - Presets: nine built in (Natural, Vivid, Matte film, Warm sunset, Cool blue, two B&W, Night sky, Portrait soft) plus your own. Apply one to many photos from the library.
 - Masks: brush, linear and radial gradients, luminance range, colour range, **subject** and **sky**, combined with add / subtract / intersect, each with its own local adjustments.
@@ -107,7 +111,8 @@ Stillscraft can learn how *you* cull and edit. Everything runs and stays on your
   repository or its releases; they stay on the computer that trained them.
 
 Headless helpers: `stillscraft --import-history DIR…`, `--train-profile NAME [--size fast|balanced|best]`,
-`--history-stats`, `--try-auto PHOTO [PROFILE]`, `--dataset` (renders training data for the edit models), `--eval-edit`
+`--history-stats`, `--try-auto PHOTO [PROFILE]`, `--noise PHOTO…` (noise measured and how much auto noise reduction
+cleans), `--try-denoise PHOTO OUT.jpg [X Y]` (before and after at 100%), `--dataset` (renders training data for the edit models), `--eval-edit`
 (how close the edit models get to the retouchers; `--serve` answers many trained versions quickly) and `--cull-check`
 (how Smart cull agrees with your own picks and rejects).
 

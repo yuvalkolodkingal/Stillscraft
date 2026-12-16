@@ -236,6 +236,9 @@ fn settings_json(e: &crate::edits::Edits) -> Value {
     if e.mono {
         m.insert("black_and_white".into(), json!(true));
     }
+    if !e.nr_auto {
+        m.insert("auto_noise_reduction".into(), json!(false));
+    }
     if !e.masks.is_empty() {
         m.insert("masks".into(), json!(e.masks.len()));
     }
@@ -378,6 +381,9 @@ fn t_edit(a: &Value) -> anyhow::Result<Output> {
         }
         if let Some(bw) = b(a, "black_and_white") {
             ed.mono = bw;
+        }
+        if let Some(on) = b(a, "auto_noise_reduction") {
+            ed.nr_auto = on;
         }
         if let Some(Value::Array(c)) = arg(a, "crop") {
             let c: Vec<f32> = c.iter().filter_map(|x| x.as_f64().map(|v| v as f32)).collect();
@@ -884,6 +890,7 @@ pub fn tools() -> Vec<Tool> {
                 "relative": {"type": "boolean", "description": "add to the current values instead of setting them"},
                 "reset": {"type": "boolean"},
                 "black_and_white": {"type": "boolean"},
+                "auto_noise_reduction": {"type": "boolean", "description": "clean noise by as much as the photo has (on by default)"},
                 "crop": {"description": "[x, y, width, height] as fractions 0..1 of the rotated photo, or \"none\""}}}),
             read_only: false,
             destructive: false,

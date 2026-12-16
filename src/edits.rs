@@ -35,6 +35,8 @@ pub struct Edits {
     pub dehaze: f32,     // -100..100
     pub nr_luma: f32,    // 0..100
     pub nr_chroma: f32,  // 0..100
+    /// Automatic noise reduction: cleans the photo by as much noise as it finds (on by default).
+    pub nr_auto: bool,
     /// Tone curve points on display values, empty = straight line.
     pub curve: Vec<[f32; 2]>,
     /// HSL mixer, [hue, sat, lum] per band (red, orange, yellow, green, aqua, blue, purple, magenta).
@@ -71,6 +73,7 @@ impl Default for Edits {
             dehaze: 0.0,
             nr_luma: 0.0,
             nr_chroma: 0.0,
+            nr_auto: true,
             curve: Vec::new(),
             hsl: [[0.0; 3]; 8],
             grade: [220.0, 0.0, 40.0, 0.0, 0.0],
@@ -205,6 +208,7 @@ impl Edits {
                 "denoise" => {
                     e.nr_luma = f(&p, "luma").unwrap_or(0.0);
                     e.nr_chroma = f(&p, "chroma").unwrap_or(0.0);
+                    e.nr_auto = p.get("auto").and_then(|v| v.as_bool()).unwrap_or(true);
                 }
                 "tone_curve" => {
                     e.curve = p
@@ -310,8 +314,8 @@ impl Edits {
         if self.vignette != 0.0 {
             out.push(entry("vignette", json!({"amount": self.vignette / 100.0})));
         }
-        if self.nr_luma != 0.0 || self.nr_chroma != 0.0 {
-            out.push(entry("denoise", json!({"luma": self.nr_luma, "chroma": self.nr_chroma})));
+        if self.nr_luma != 0.0 || self.nr_chroma != 0.0 || !self.nr_auto {
+            out.push(entry("denoise", json!({"luma": self.nr_luma, "chroma": self.nr_chroma, "auto": self.nr_auto})));
         }
         if self.dehaze != 0.0 {
             out.push(entry("dehaze", json!({"strength": self.dehaze / 100.0})));
@@ -367,6 +371,18 @@ impl Edits {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_noise_reduction_is_saved() {
+        assert!(Edits::default().nr_auto);
+        assert!(!Edits::default().to_stack(&[]).iter().any(|e| e["op"] == "denoise"), "the default writes no denoise entry");
+        let off = Edits { nr_auto: false, ..Default::default() };
+        let (back, unknown) = Edits::from_stack(&off.to_stack(&[]));
+        assert!(unknown.is_empty());
+        assert_eq!(back, off);
+        let (old, _) = Edits::from_stack(&[serde_json::json!({"op": "denoise", "params": {"luma": 20.0, "chroma": 0.0}})]);
+        assert!(old.nr_auto && old.nr_luma == 20.0, "older sidecars keep auto on");
+    }
+
     use super::*;
 
     #[test]

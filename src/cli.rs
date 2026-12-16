@@ -156,6 +156,57 @@ pub fn run(args: &[String]) -> Option<i32> {
             }
             Ok(())
         })(),
+        "--noise" => (|| {
+            // stillscraft --noise PHOTO...: the noise measured in each photo and how much auto noise reduction cleans
+            println!("{:>8} {:>8} {:>6} {:>6} {:>5} {:>5}  photo", "luma", "colour", "auto L", "auto C", "corr", "ms");
+            for p in rest {
+                let (lin, is_raw) = crate::formats::load_linear(Path::new(p))?;
+                let e = crate::edits::Edits { nr_auto: false, ..Default::default() };
+                let scene = crate::pipeline::scene_stage(&lin, is_raw, &e, None);
+                let t = std::time::Instant::now();
+                let n = crate::looks::measure_noise(&scene);
+                let ms = t.elapsed().as_millis();
+                let (al, ac) = n.auto_amount();
+                println!("{:>8.4} {:>8.4} {:>6.2} {:>6.2} {:>5.2} {ms:>5}  {p}", n.luma_level(), n.chroma_level(), al, ac, n.corr[0]);
+            }
+            Ok(())
+        })(),
+        "--try-denoise" => (|| {
+            // stillscraft --try-denoise PHOTO OUT.jpg [X Y]: before | after at 100%, around X,Y (0..1, default the centre)
+            let photo = Path::new(rest.first().ok_or_else(|| anyhow::anyhow!("give a photo"))?);
+            let out = rest.get(1).ok_or_else(|| anyhow::anyhow!("give an output file"))?;
+            let at = |i: usize| rest.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.5);
+            let (lin, is_raw) = crate::formats::load_linear(photo)?;
+            let ai = crate::pipeline::AiMasks::default();
+            let off = crate::edits::Edits { nr_auto: false, ..Default::default() };
+            let t = std::time::Instant::now();
+            let a = crate::pipeline::to_rgb8(&crate::pipeline::render(&lin, is_raw, &off, &ai));
+            let t_off = t.elapsed();
+            let t = std::time::Instant::now();
+            let b = crate::pipeline::to_rgb8(&crate::pipeline::render(&lin, is_raw, &crate::edits::Edits::default(), &ai));
+            println!("{}x{}: render {} ms without, {} ms with auto noise reduction", lin.w, lin.h, t_off.as_millis(), t.elapsed().as_millis());
+            let s = 600.min(a.width()).min(a.height());
+            let x = ((at(2) * a.width() as f32) as u32).saturating_sub(s / 2).min(a.width() - s);
+            let y = ((at(3) * a.height() as f32) as u32).saturating_sub(s / 2).min(a.height() - s);
+            let mut both = image::RgbImage::new(2 * s + 8, s);
+            image::imageops::replace(&mut both, &image::imageops::crop_imm(&a, x, y, s, s).to_image(), 0, 0);
+            image::imageops::replace(&mut both, &image::imageops::crop_imm(&b, x, y, s, s).to_image(), (s + 8) as i64, 0);
+            both.save(out)?;
+            // the preview (a 2048 px copy, with the noise measured on the full-size photo) against the
+            // full-size result made as small: how alike they are
+            let work = lin.downscaled(2048);
+            let small_of_full = image::imageops::resize(&b, work.w as u32, work.h as u32, image::imageops::FilterType::Triangle);
+            let psnr = |x: &image::RgbImage| {
+                let mse = x.as_raw().iter().zip(small_of_full.as_raw()).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / x.as_raw().len() as f64;
+                10.0 * (255.0f64 * 255.0 / mse.max(1e-9)).log10()
+            };
+            let known = crate::pipeline::AiMasks { noise: Some(crate::pipeline::AiMasks::noise_for(&lin, &work)), ..Default::default() };
+            let with_known = crate::pipeline::to_rgb8(&crate::pipeline::render(&work, is_raw, &crate::edits::Edits::default(), &known));
+            let measured_small = crate::pipeline::to_rgb8(&crate::pipeline::render(&work, is_raw, &crate::edits::Edits::default(), &ai));
+            let none = crate::pipeline::to_rgb8(&crate::pipeline::render(&work, is_raw, &off, &ai));
+            println!("preview vs full size made small (PSNR dB): noise from the full size {:.1}, measured on the preview {:.1}, no noise reduction {:.1}", psnr(&with_known), psnr(&measured_small), psnr(&none));
+            Ok(())
+        })(),
         "--try-auto" => (|| {
             // stillscraft --try-auto PHOTO [PROFILE]: print what each auto edit would set
             let photo = PathBuf::from(rest.first().ok_or_else(|| anyhow::anyhow!("give a photo"))?);

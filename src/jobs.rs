@@ -98,7 +98,9 @@ pub fn render_edited(primary: &Path, max_edge: usize) -> anyhow::Result<image::R
     let (edits, _) = crate::edits::Edits::from_stack(&sc.stack());
     let slot = crate::formats::decode_slot();
     let (lin, is_raw) = crate::formats::load_linear(primary)?;
-    let lin = if max_edge > 0 { lin.downscaled(max_edge) } else { lin };
+    let small = if max_edge > 0 { lin.downscaled(max_edge) } else { lin.clone() };
+    let noise = crate::pipeline::AiMasks::noise_for(&lin, &small);
+    let lin = small;
     if max_edge > 0 {
         drop(slot); // the rest works on the small copy
     }
@@ -106,6 +108,7 @@ pub fn render_edited(primary: &Path, max_edge: usize) -> anyhow::Result<image::R
     let ai = crate::pipeline::AiMasks {
         subject: edits.masks.iter().any(|m| m.parts.iter().any(|p| p.shape == crate::masks::Shape::Subject)).then(|| crate::ml::subject_mask(&geo)),
         sky: edits.masks.iter().any(|m| m.parts.iter().any(|p| p.shape == crate::masks::Shape::Sky)).then(|| crate::ml::sky_mask(&geo)),
+        noise: Some(noise),
     };
     Ok(crate::pipeline::to_rgb8(&crate::pipeline::render(&geo, is_raw, &edits, &ai)))
 }

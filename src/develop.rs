@@ -80,6 +80,9 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
     drop(_slot);
     let full = Arc::new(full);
     let work = Arc::new(full.downscaled(WORK_EDGE));
+    // noise is measured once, on the full-size photo, and scaled to the preview
+    let noise_full = crate::looks::measure_noise(&full);
+    let noise_work = noise_full.downscaled(full.w.max(full.h) as f32 / work.w.max(work.h) as f32);
     let small = Arc::new(work.downscaled(crate::auto::AUTO_EDGE * 2));
     let _ = tx.send(Out::Loaded { w: full.w, h: full.h, is_raw, small });
     repaint();
@@ -113,7 +116,7 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
             let src = if req.full { &full } else { &work };
             c.geo = Some(Arc::new(pipeline::apply_geometry(src, &req.edits)));
             c.key = key;
-            c.ai = AiMasks::default();
+            c.ai = AiMasks { noise: Some(if req.full { noise_full.clone() } else { noise_work.clone() }), ..AiMasks::default() };
             c.ai_subject_done = false;
             c.ai_sky_done = false;
             c.stage.clear();
@@ -133,7 +136,7 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
             c.ai_sky_done = true;
         }
         let edits = if req.before {
-            Edits { turns: req.edits.turns, angle: req.edits.angle, crop: req.edits.crop, ..Edits::default() }
+            Edits { turns: req.edits.turns, angle: req.edits.angle, crop: req.edits.crop, nr_auto: false, ..Edits::default() }
         } else {
             req.edits.clone()
         };
@@ -858,6 +861,12 @@ impl Develop {
         });
         egui::CollapsingHeader::new(RichText::new("Detail").strong()).default_open(false).show(ui, |ui| {
             self.slider(ui, "Sharpening", |e| &mut e.sharpen, 0.0..=150.0, 0);
+            let mut auto = self.edits.nr_auto;
+            if ui.checkbox(&mut auto, "Auto noise reduction").on_hover_text("Measures the noise in the photo and cleans it by as much as it finds; clean photos are left alone. The sliders add more.").changed() {
+                self.checkpoint();
+                self.edits.nr_auto = auto;
+                self.changed();
+            }
             self.slider(ui, "Noise", |e| &mut e.nr_luma, 0.0..=100.0, 0);
             self.slider(ui, "Color noise", |e| &mut e.nr_chroma, 0.0..=100.0, 0);
         });
