@@ -291,18 +291,23 @@ pub struct EditHead {
     pub w: Vec<Vec<f32>>,
     pub b: Vec<f32>,
     pub lambda: f32,
-    /// it predicts your corrections to the algorithmic auto edit (added to it), not the values
+    /// it predicts your corrections to an auto edit (added to it), not the values
     #[serde(default)]
     pub residual: bool,
+    /// which auto edit the corrections are to: "pro" (Pro edit's guess) or the algorithmic one
+    #[serde(default)]
+    pub on: String,
 }
 
 impl EditHead {
-    /// Your sliders for a photo; `algo` is the algorithmic auto edit (needed when `residual`).
-    pub fn predict_for(&self, x: &[f32], algo: &crate::training::Sliders) -> Option<crate::training::Sliders> {
+    /// Your sliders for a photo; `algo` is the algorithmic auto edit and `pro` Pro edit's guess
+    /// (the one the layer corrects is needed when `residual`).
+    pub fn predict_for(&self, x: &[f32], algo: &crate::training::Sliders, pro: Option<&crate::training::Sliders>) -> Option<crate::training::Sliders> {
         let mut p = self.raw(x)?;
         if self.residual {
+            let base = if self.on == "pro" { pro? } else { algo };
             for k in 0..KNOBS {
-                p.0[k] += algo.0[k];
+                p.0[k] += base.0[k];
             }
         }
         for (i, knob) in crate::auto::Knob::ALL.iter().enumerate() {
@@ -354,6 +359,14 @@ pub struct EditSample {
     pub weight: f32,
     /// the algorithmic auto edit of the photo, same scale (when it could be worked out)
     pub base: Option<[f32; KNOBS]>,
+    /// Pro edit's guess for the photo, same scale (when the edit models are installed)
+    pub pro: Option<[f32; KNOBS]>,
+}
+
+impl EditSample {
+    fn base_for(&self, on: &str) -> Option<[f32; KNOBS]> {
+        if on == "pro" { self.pro } else { self.base }
+    }
 }
 
 /// Solve `a x = b` for a symmetric positive definite `a` (n×n, row-major) by Cholesky.
@@ -439,7 +452,7 @@ pub fn fit_edit(samples: &[&EditSample], lambda: f32) -> Option<EditHead> {
         w.push(wk.iter().map(|v| *v as f32).collect());
         b.push(mean as f32);
     }
-    Some(EditHead { norm, w, b, lambda, residual: false })
+    Some(EditHead { norm, w, b, lambda, residual: false, on: String::new() })
 }
 
 /// "Within a small step": 0.25 EV of exposure, 8 of temperature or tint, 10 of the others.
@@ -466,6 +479,11 @@ pub struct EditCheck {
     pub algo_within: Option<f32>,
     #[serde(default)]
     pub residual: bool,
+    /// the same for Pro edit's guess
+    #[serde(default)]
+    pub pro_within: Option<f32>,
+    #[serde(default)]
+    pub on: String,
 }
 
 impl EditCheck {
@@ -475,6 +493,7 @@ impl EditCheck {
             self.within * 10.0,
             self.average_within * 10.0,
             self.algo_within.map(|a| format!(", plain Auto: {:.1}", a * 10.0)).unwrap_or_default()
+                + &self.pro_within.map(|a| format!(", Pro edit: {:.1}", a * 10.0)).unwrap_or_default()
         )
     }
 }
@@ -510,22 +529,29 @@ pub fn train_edit(samples: &[EditSample]) -> Option<(EditHead, EditCheck)> {
         let z = h.norm.apply(&s.x);
         let mut p = [0f32; KNOBS];
         for k in 0..KNOBS {
-            p[k] = dot(&z, &h.w[k]) + h.b[k] + if h.residual { s.base?[k] } else { 0.0 };
+            p[k] = dot(&z, &h.w[k]) + h.b[k] + if h.residual { s.base_for(&h.on)?[k] } else { 0.0 };
         }
         Some(p)
     };
     let with_base = samples.iter().filter(|s| s.base.is_some()).count();
-    let modes: &[bool] = if with_base * 5 >= samples.len() * 4 { &[false, true] } else { &[false] };
+    let with_pro = samples.iter().filter(|s| s.pro.is_some()).count();
+    let mut modes: Vec<(bool, &str)> = vec![(false, "")];
+    if with_base * 5 >= samples.len() * 4 {
+        modes.push((true, "algorithmic"));
+    }
+    if with_pro * 5 >= samples.len() * 4 {
+        modes.push((true, "pro"));
+    }
     let mut best: Option<(f32, EditHead, f32, Vec<f32>)> = None;
-    for &residual in modes {
-        // residual: learn final - algorithmic on the photos where the algorithmic edit is known
+    for &(residual, on) in &modes {
+        // residual: learn final - auto edit on the photos where that edit is known
         let rows: Vec<EditSample> = train
             .iter()
-            .filter(|s| !residual || s.base.is_some())
+            .filter(|s| !residual || s.base_for(on).is_some())
             .map(|s| {
                 let mut t = (*s).clone();
                 if residual {
-                    let b = s.base.unwrap();
+                    let b = s.base_for(on).unwrap();
                     for k in 0..KNOBS {
                         t.y[k] -= b[k];
                     }
@@ -537,6 +563,7 @@ pub fn train_edit(samples: &[EditSample]) -> Option<(EditHead, EditCheck)> {
         for f in [0.03f32, 0.1, 0.3, 1.0, 3.0, 10.0] {
             let Some(mut h) = fit_edit(&refs, f * d) else { continue };
             h.residual = residual;
+            h.on = on.to_string();
             let (within, mae) = eval(&|s| head_pred(&h, s));
             let score = score_of(&mae);
             if best.as_ref().is_none_or(|b| score > b.0) {
@@ -561,15 +588,16 @@ pub fn train_edit(samples: &[EditSample]) -> Option<(EditHead, EditCheck)> {
     }
     let (aw, amae) = eval(&|_| Some(avg));
     let algo_within = (with_base > 0).then(|| eval(&|s| s.base).0);
-    let check = EditCheck { held_out: test.len(), within, average_within: aw, mae, average_mae: amae, algo_within, residual: h.residual };
+    let pro_within = (with_pro > 0).then(|| eval(&|s| s.pro).0);
+    let check = EditCheck { held_out: test.len(), within, average_within: aw, mae, average_mae: amae, algo_within, residual: h.residual, pro_within, on: h.on.clone() };
     let rows: Vec<EditSample> = samples
         .iter()
-        .filter(|s| !h.residual || s.base.is_some())
+        .filter(|s| !h.residual || s.base_for(&h.on).is_some())
         .map(|s| {
             let mut t = s.clone();
             if h.residual {
                 for k in 0..KNOBS {
-                    t.y[k] -= s.base.unwrap()[k];
+                    t.y[k] -= s.base_for(&h.on).unwrap()[k];
                 }
             }
             t
@@ -578,6 +606,7 @@ pub fn train_edit(samples: &[EditSample]) -> Option<(EditHead, EditCheck)> {
     let all: Vec<&EditSample> = rows.iter().collect();
     let mut full = fit_edit(&all, h.lambda)?;
     full.residual = h.residual;
+    full.on = h.on.clone();
     Some((full, check))
 }
 
@@ -740,12 +769,14 @@ pub fn edit_samples(l: &Loaded, edits: &[EditRecord], folders: &[PathBuf], progr
     let recs: Vec<&EditRecord> = edits.iter().filter(|r| under(folders, &r.photo) && r.preview.exists()).collect();
     let files: Vec<PathBuf> = recs.iter().map(|r| r.preview.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let fps = fingerprints(l, &files, false, progress, "Editing");
-    let bases = algorithmic_bases(&recs.iter().map(|r| r.photo.clone()).collect::<Vec<_>>(), progress);
+    let pairs: Vec<(PathBuf, PathBuf)> = recs.iter().map(|r| (r.photo.clone(), r.preview.clone())).collect();
+    let bases = algorithmic_bases(&pairs, progress);
     recs.iter()
         .filter_map(|r| {
             let fp = fps.get(&r.preview)?;
-            let base = bases.get(&r.photo).map(|s| s.scaled());
-            Some(EditSample { x: edit_input(&fp.v, &fp.tone), y: r.final_.scaled(), known: r.known(), weight: r.weight(), base })
+            let base = bases.get(&r.photo).map(|s| s.0.scaled());
+            let pro = bases.get(&r.photo).and_then(|s| s.1).map(|s| s.scaled());
+            Some(EditSample { x: edit_input(&fp.v, &fp.tone), y: r.final_.scaled(), known: r.known(), weight: r.weight(), base, pro })
         })
         .collect()
 }
@@ -776,7 +807,44 @@ pub fn algorithmic_cached(photo: &Path) -> anyhow::Result<crate::training::Slide
     Ok(s)
 }
 
-fn algorithmic_bases(photos: &[PathBuf], progress: &Progress) -> HashMap<PathBuf, crate::training::Sliders> {
+/// Pro edit's guess for a photo (no search: the guesser and the white balance network), cached per
+/// file and per version of the edit models. None when they are not installed.
+pub fn pro_cached(photo: &Path, preview: &Path) -> Option<crate::training::Sliders> {
+    let models = crate::brain::models_dir();
+    let g = models.join("edit-guesser.json");
+    if !g.exists() {
+        return None;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(photo.to_string_lossy().as_bytes());
+    for f in [photo.to_path_buf(), g, models.join("edit-wb.json")] {
+        if let Ok(m) = std::fs::metadata(&f) {
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+            h.update(&t.to_le_bytes());
+            h.update(&m.len().to_le_bytes());
+        }
+    }
+    h.update(b"pro-1");
+    let dir = dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("stillscraft").join("auto-edits");
+    let file = dir.join(format!("{}.json", &h.finalize().to_hex()[..24]));
+    if let Some(s) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+        return Some(s);
+    }
+    let (lin, is_raw) = crate::formats::load_linear(photo).ok()?;
+    let small = lin.downscaled(crate::auto::AUTO_EDGE * 2);
+    drop(lin);
+    let (e, note) = crate::editmodel::auto_edit(&small, is_raw, &crate::edits::Edits::default(), preview, None, false).ok()?;
+    if !note.contains("guesser") {
+        return None;
+    }
+    let s = crate::training::Sliders::of(&e);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&file, serde_json::to_string(&s).ok()?);
+    Some(s)
+}
+
+/// The algorithmic auto edit and Pro edit's guess of each photo (photo, preview).
+fn algorithmic_bases(photos: &[(PathBuf, PathBuf)], progress: &Progress) -> HashMap<PathBuf, (crate::training::Sliders, Option<crate::training::Sliders>)> {
     use rayon::prelude::*;
     let done = std::sync::atomic::AtomicUsize::new(0);
     let n = photos.len();
@@ -786,10 +854,11 @@ fn algorithmic_bases(photos: &[PathBuf], progress: &Progress) -> HashMap<PathBuf
     pool.install(|| photos
         .par_iter()
         .filter_map(|p| {
-            let r = std::panic::catch_unwind(|| algorithmic_cached(p)).ok()?.ok().map(|s| (p.clone(), s));
+            let (p, pv) = p;
+            let r = std::panic::catch_unwind(|| algorithmic_cached(p)).ok()?.ok().map(|s| (p.clone(), (s, std::panic::catch_unwind(|| pro_cached(p, pv)).ok().flatten())));
             let k = done.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if k % 20 == 0 || k == n {
-                say(progress, format!("Editing: working out the plain Auto edit, {k} of {n}…"));
+                say(progress, format!("Editing: working out the plain Auto and Pro edits, {k} of {n}…"));
             }
             r
         })
@@ -894,7 +963,7 @@ mod tests {
             y[3] = 40.0 * x[1] + 15.0;
             let mut known = [true; KNOBS];
             known[7] = false;
-            samples.push(EditSample { x, y, known, weight: 1.0, base: None });
+            samples.push(EditSample { x, y, known, weight: 1.0, base: None, pro: None });
         }
         let (h, c) = train_edit(&samples).unwrap();
         assert!(c.within > 0.9 && c.within >= c.average_within, "{c:?}");

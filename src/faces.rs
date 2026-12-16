@@ -248,6 +248,32 @@ fn sharpness(img: &image::RgbImage, r: [f32; 4]) -> f32 {
 }
 
 /// How tall the dark iris/lash region is within the eye opening: ~0.5+ open, ~0.2 closed.
+/// The open/closed eye network (`eyes.onnx` in the models folder), when installed.
+pub fn eye_model() -> Option<std::sync::Arc<crate::brain::Loaded>> {
+    static M: OnceLock<Option<std::sync::Arc<crate::brain::Loaded>>> = OnceLock::new();
+    M.get_or_init(|| {
+        crate::brain::models_dir().join("eyes.onnx").exists().then(|| crate::brain::load_stem("eyes", crate::brain::Size::Fast).inspect_err(|e| log::warn!("eye model: {e:#}")).ok()).flatten().map(std::sync::Arc::new)
+    })
+    .clone()
+}
+
+/// Which eye check measured the faces (part of the cache keys of measured photos).
+pub fn eye_check_version() -> String {
+    eye_model().map(|m| m.manifest.version.clone()).unwrap_or_else(|| "heuristic".into())
+}
+
+/// Chance that the eye at `eye` is open: a square of half the eye distance around it, to the network.
+fn eye_open(m: &crate::brain::Loaded, img: &image::RgbImage, eye: [f32; 2], d: f32) -> Option<f32> {
+    let h = 0.25 * d;
+    let (x0, y0) = ((eye[0] - h).max(0.0) as u32, (eye[1] - h).max(0.0) as u32);
+    let side = (2.0 * h).ceil() as u32;
+    if x0 + side > img.width() || y0 + side > img.height() || side < 6 {
+        return None;
+    }
+    let crop = image::imageops::crop_imm(img, x0, y0, side, side).to_image();
+    m.embed(&crop).ok()?.first().copied().filter(|v| v.is_finite())
+}
+
 fn eye_extent(img: &image::RgbImage, eye: [f32; 2], d: f32) -> f32 {
     let (hw, hh) = (0.22 * d, 0.16 * d);
     // skin reference from the cheek just below the eye
@@ -289,12 +315,20 @@ pub fn detect(img: &image::RgbImage) -> Vec<Face> {
         .into_iter()
         .map(|(score, r, lm)| {
             let d = ((lm[0][0] - lm[1][0]).powi(2) + (lm[0][1] - lm[1][1]).powi(2)).sqrt();
-            let eyes_open = if d >= 14.0 {
-                let a = eye_extent(img, lm[0], d);
-                let b = eye_extent(img, lm[1], d);
-                Some(((a.min(b) - 0.2) / 0.3).clamp(0.0, 1.0))
-            } else {
-                None
+            let eyes_open = match eye_model() {
+                // the eye network: closed only when both eyes look closed; too small to tell: no answer
+                Some(m) => (d >= 20.0)
+                    .then(|| match (eye_open(&m, img, lm[0], d), eye_open(&m, img, lm[1], d)) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    })
+                    .flatten(),
+                None if d >= 14.0 => {
+                    let a = eye_extent(img, lm[0], d);
+                    let b = eye_extent(img, lm[1], d);
+                    Some(((a.min(b) - 0.2) / 0.3).clamp(0.0, 1.0))
+                }
+                None => None,
             };
             Face {
                 rect: [r[0] / w, r[1] / h, r[2] / w, r[3] / h],

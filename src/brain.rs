@@ -268,6 +268,41 @@ pub struct Fp {
     pub tone: [f32; TONE],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<crate::cull::Metrics>,
+    /// photographers' rating from the aesthetic model (when it is installed and wanted)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aesthetic: Option<f32>,
+}
+
+/// The aesthetic model (`aesthetic.onnx` in the models folder): DINOv2 fine-tuned on how
+/// photographers rate photos (AVA). Used by Smart cull when no profile is active.
+pub fn aesthetic() -> Option<Arc<Loaded>> {
+    static A: OnceLock<Option<Arc<Loaded>>> = OnceLock::new();
+    A.get_or_init(|| {
+        models_dir().join("aesthetic.onnx").exists().then(|| load_stem("aesthetic", Size::Best).inspect_err(|e| log::warn!("aesthetic model: {e:#}")).ok()).flatten().map(Arc::new)
+    })
+    .clone()
+}
+
+/// Whether fingerprint jobs should also rate photos with the aesthetic model (no profile active).
+pub static WANT_AESTHETIC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `fingerprint_file`, also rated by the aesthetic model when `aesthetic` is set and it is installed.
+pub fn fingerprint_file_with(l: &Loaded, preview: &Path, with_metrics: bool, aesthetic: bool) -> anyhow::Result<Fp> {
+    let mut fp = fingerprint_file(l, preview, with_metrics)?;
+    if aesthetic
+        && let Some(a) = self::aesthetic()
+    {
+        let file = cache_dir().join(format!("{}.json", cache_key(preview, &format!("{}+{}", l.manifest.version, a.manifest.version), with_metrics)));
+        if let Some(c) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Fp>(&t).ok())
+            && c.aesthetic.is_some()
+        {
+            return Ok(c);
+        }
+        let pv = crate::formats::load_preview(preview, 1024, false)?;
+        fp.aesthetic = a.embed(&pv.img).ok().and_then(|v| v.first().copied()).filter(|v| v.is_finite());
+        let _ = std::fs::write(&file, serde_json::to_string(&Fp { v: fp.v.iter().map(|x| (x * 1e5).round() / 1e5).collect(), ..fp.clone() })?);
+    }
+    Ok(fp)
 }
 
 /// A summary of the photo's tones and colour (all roughly 0..1): luminance percentiles, clipping,
@@ -338,6 +373,9 @@ fn cache_key(path: &Path, version: &str, metrics: bool) -> String {
         h.update(&m.len().to_le_bytes());
     }
     h.update(version.as_bytes());
+    if metrics {
+        h.update(crate::faces::eye_check_version().as_bytes());
+    }
     h.update(&[metrics as u8, 2]);
     h.finalize().to_hex()[..24].to_string()
 }
@@ -360,7 +398,7 @@ pub fn fingerprint_file(l: &Loaded, preview: &Path, with_metrics: bool) -> anyho
         m.faces = crate::faces::detect(&pv.img);
         m
     });
-    let fp = Fp { v, tone: tone(&pv.img), metrics };
+    let fp = Fp { v, tone: tone(&pv.img), metrics, aesthetic: None };
     let _ = std::fs::create_dir_all(&dir);
     // short decimals: the cache stays small and the numbers are far more precise than the model
     let _ = std::fs::write(&file, serde_json::to_string(&Fp { v: fp.v.iter().map(|x| (x * 1e5).round() / 1e5).collect(), ..fp.clone() })?);

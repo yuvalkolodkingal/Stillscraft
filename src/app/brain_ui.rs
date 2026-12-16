@@ -79,6 +79,8 @@ impl StillscraftApp {
             (None, Some(size), Some(v)) => crate::editmodel::cull_general(size, v).map(|m| (m, 0.5)),
             _ => None,
         };
+        self.lib.aesthetic = (layer.is_none() && crate::brain::aesthetic().is_some()).then_some(crate::cull::AESTHETIC_WEIGHT);
+        crate::brain::WANT_AESTHETIC.store(self.lib.aesthetic.is_some(), std::sync::atomic::Ordering::Relaxed);
         self.lib.cull_layer = layer;
         self.regroup_pending = true;
     }
@@ -203,7 +205,7 @@ impl StillscraftApp {
         }
         if let Some(e) = self.lib.get_mut(id) {
             e.fp = Some(fp);
-            if self.lib.cull_layer.is_some() || self.lib.general_cull.is_some() {
+            if self.lib.cull_layer.is_some() || self.lib.general_cull.is_some() || self.lib.aesthetic.is_some() {
                 self.regroup_pending = true;
             }
         }

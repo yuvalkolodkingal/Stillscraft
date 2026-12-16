@@ -81,6 +81,7 @@ fn thumb_key(job: &Job) -> String {
     h.update(&t.to_le_bytes());
     h.update(&s.to_le_bytes());
     h.update(&THUMB_VERSION.to_le_bytes());
+    h.update(crate::faces::eye_check_version().as_bytes());
     if job.edited {
         let sc = crate::sidecar::sidecar_path(&job.primary);
         let (t, s) = mtime(&sc);
@@ -145,7 +146,8 @@ fn run(job: &Job) -> Done {
         }
         JobKind::Fingerprint => {
             let l = crate::brain::active().ok_or_else(|| anyhow::anyhow!("no fingerprint model"))?;
-            let fp = crate::brain::fingerprint_file(&l, &job.preview_src, false)?;
+            let want = crate::brain::WANT_AESTHETIC.load(std::sync::atomic::Ordering::Relaxed);
+            let fp = crate::brain::fingerprint_file_with(&l, &job.preview_src, false, want)?;
             Ok(Done::Fingerprint { id, fp: std::sync::Arc::new(fp), model: l.manifest.version.clone() })
         }
         JobKind::Meta => {

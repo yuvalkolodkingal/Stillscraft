@@ -13,7 +13,7 @@
 //! base and the personal layer adjusts it.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,172 @@ pub struct Mlp {
     /// what the held-out test said, for the UI
     #[serde(default)]
     pub note: String,
+    /// what the network reads, in order (empty: the original layout of its kind). Blocks:
+    /// `fp`, `tone`, `neutral` (description of the neutral render), `colour` (colour statistics of
+    /// the neutral render), `style` (one-hot), `cand` and `cand_colour` (of the version being rated)
+    #[serde(default)]
+    pub inputs: Vec<String>,
+    /// rater only: how the search uses it (tuned with the network)
+    #[serde(default)]
+    pub search: Option<SearchCfg>,
+}
+
+/// How the rater search explores (stored in the rater, evolved with it).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SearchCfg {
+    /// score lost per small step away from the guess (no profile)
+    pub pull: f32,
+    /// the same with a style profile
+    pub pull_style: f32,
+    /// candidates rendered
+    pub budget: usize,
+    /// how far candidates move (1 = about 1.5 small steps)
+    pub scale: f32,
+    /// how far temperature and tint may move, relative to the rest (0 = the guess is kept)
+    pub wb_scale: f32,
+    /// chance that a slider moves in a candidate
+    #[serde(default = "default_move")]
+    pub move_chance: f32,
+}
+
+fn default_move() -> f32 {
+    0.4
+}
+
+impl Default for SearchCfg {
+    fn default() -> Self {
+        SearchCfg { pull: 0.03, pull_style: 0.15, budget: 128, scale: 1.0, wb_scale: 1.0, move_chance: 0.4 }
+    }
+}
+
+/// What the edit networks can read about a photo.
+#[derive(Clone, Default)]
+pub struct Feats {
+    pub fp: Vec<f32>,
+    pub tone: Vec<f32>,
+    pub neutral: Vec<f32>,
+    pub colour: Vec<f32>,
+}
+
+impl Feats {
+    /// From the neutral render (and its fingerprint).
+    pub fn of(fp: Vec<f32>, img: &image::RgbImage) -> Feats {
+        Feats { fp, tone: crate::brain::tone(img).to_vec(), neutral: describe(img), colour: colour(img) }
+    }
+}
+
+impl Mlp {
+    /// The network's input for a photo (`cand`: the rendered version being rated).
+    pub fn input(&self, f: &Feats, style: Option<usize>, cand: Option<&image::RgbImage>, legacy: &[&str]) -> Vec<f32> {
+        let mut x = Vec::with_capacity(self.norm.mean.len());
+        let blocks: Vec<&str> = if self.inputs.is_empty() { legacy.to_vec() } else { self.inputs.iter().map(String::as_str).collect() };
+        for b in blocks {
+            match b {
+                "fp" => x.extend_from_slice(&f.fp),
+                "tone" => x.extend_from_slice(&f.tone),
+                "neutral" => x.extend_from_slice(&f.neutral),
+                "colour" => x.extend_from_slice(&f.colour),
+                "style" => (0..self.styles.len()).for_each(|i| x.push((i == style.unwrap_or(self.default_style)) as u8 as f32)),
+                "cand" => x.extend(cand.map(describe).unwrap_or_else(|| vec![0.0; crate::brain::TONE + 16])),
+                "cand_colour" => x.extend(cand.map(colour).unwrap_or_else(|| vec![0.0; COLOUR])),
+                other => log::warn!("unknown network input {other}"),
+            }
+        }
+        x
+    }
+}
+
+/// Number of colour statistics.
+pub const COLOUR: usize = 56;
+
+/// Colour statistics of a render, for white balance: log-chroma (ln g/r, ln g/b) averages over the
+/// whole photo, by brightness zone, of the brightest pixels, of near-grey pixels, shades of grey,
+/// edges, and a 6x6 histogram of log-chroma.
+pub fn colour(img: &image::RgbImage) -> Vec<f32> {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let px = img.as_raw();
+    let at = |x: usize, y: usize| {
+        let i = (y * w + x) * 3;
+        [px[i] as f32 / 255.0 + 0.01, px[i + 1] as f32 / 255.0 + 0.01, px[i + 2] as f32 / 255.0 + 0.01]
+    };
+    let uv = |c: [f32; 3]| ((c[1] / c[0]).ln(), (c[1] / c[2]).ln());
+    let mut f = Vec::with_capacity(COLOUR);
+    let mut all = [0f64; 3];
+    let mut zone = [[0f64; 3]; 3];
+    let mut zn = [0f64; 3];
+    let mut grey = [0f64; 3];
+    let mut gn = 0f64;
+    let mut p6 = [0f64; 3];
+    let mut edge = [0f64; 3];
+    let mut hist = [0f32; 36];
+    let mut lum: Vec<(f32, [f32; 3])> = Vec::with_capacity(w * h);
+    let mut n = 0f64;
+    for y in 0..h {
+        for x in 0..w {
+            let c = at(x, y);
+            let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            lum.push((l, c));
+            if c.iter().any(|&v| v > 0.99) {
+                continue; // clipped
+            }
+            n += 1.0;
+            for k in 0..3 {
+                all[k] += c[k] as f64;
+                p6[k] += (c[k] as f64).powi(6);
+            }
+            let z = if l < 0.2 { 0 } else if l < 0.6 { 1 } else { 2 };
+            zn[z] += 1.0;
+            for k in 0..3 {
+                zone[z][k] += c[k] as f64;
+            }
+            let (mx, mn) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+            if mx - mn < 0.12 * mx && l > 0.05 {
+                gn += 1.0;
+                for k in 0..3 {
+                    grey[k] += c[k] as f64;
+                }
+            }
+            if x + 1 < w && y + 1 < h {
+                let (r, d) = (at(x + 1, y), at(x, y + 1));
+                for k in 0..3 {
+                    edge[k] += ((r[k] - c[k]).abs() + (d[k] - c[k]).abs()) as f64;
+                }
+            }
+            let (u, v) = uv(c);
+            let bin = |t: f32| (((t + 0.9) / 1.8 * 6.0).floor() as i32).clamp(0, 5) as usize;
+            hist[bin(u) * 6 + bin(v)] += 1.0;
+        }
+    }
+    let chroma = |s: [f64; 3]| -> [f32; 2] {
+        if s[1] <= 0.0 {
+            return [0.0, 0.0];
+        }
+        let (u, v) = uv([s[0] as f32 + 1e-6, s[1] as f32 + 1e-6, s[2] as f32 + 1e-6]);
+        [u, v]
+    };
+    f.extend(chroma(all));
+    for z in 0..3 {
+        f.extend(chroma(zone[z]));
+        f.push((zn[z] / n.max(1.0)) as f32);
+    }
+    lum.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let top: Vec<&(f32, [f32; 3])> = lum.iter().filter(|p| p.1.iter().all(|&v| v < 0.99)).take((w * h / 33).max(1)).collect();
+    let mut t = [0f64; 3];
+    for p in &top {
+        for k in 0..3 {
+            t[k] += p.1[k] as f64;
+        }
+    }
+    f.extend(chroma(t));
+    f.extend(chroma(grey));
+    f.push((gn / n.max(1.0)) as f32);
+    f.extend(chroma(p6.map(|v| v.powf(1.0 / 6.0))));
+    f.extend(chroma(edge));
+    let hn = hist.iter().sum::<f32>().max(1.0);
+    f.extend(hist.iter().map(|v| v / hn));
+    // pad to the fixed size
+    f.resize(COLOUR, 0.0);
+    f
 }
 
 impl Mlp {
@@ -83,10 +249,22 @@ fn cached(name: &str) -> Option<Arc<Mlp>> {
     let mut c = C.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     c.entry(name.to_string())
         .or_insert_with(|| {
-            let p = crate::brain::models_dir().join(name);
+            let p = MODELS_FROM.get().cloned().unwrap_or_else(crate::brain::models_dir).join(name);
             p.exists().then(|| Mlp::load(&p).inspect_err(|e| log::warn!("{}: {e:#}", p.display())).ok()).flatten().map(Arc::new)
         })
         .clone()
+}
+
+/// Load the edit networks from another folder (for comparing trained versions).
+pub fn use_models_from(dir: PathBuf) {
+    let _ = MODELS_FROM.set(dir);
+}
+
+static MODELS_FROM: OnceLock<PathBuf> = OnceLock::new();
+
+/// White balance network: temperature and tint like the retouchers (overrides the guesser's).
+pub fn wb_model() -> Option<Arc<Mlp>> {
+    cached("edit-wb.json")
 }
 
 pub fn guesser() -> Option<Arc<Mlp>> {
@@ -172,13 +350,8 @@ fn render8(geo: &RgbF, is_raw: bool, e: &Edits) -> image::RgbImage {
     pipeline::to_rgb8(&pipeline::render(geo, is_raw, e, &AiMasks::default()))
 }
 
-pub fn guess(g: &Mlp, fp: &[f32], tone: &[f32], style: Option<usize>) -> Sliders {
-    let mut x = fp.to_vec();
-    x.extend_from_slice(tone);
-    for i in 0..g.styles.len() {
-        x.push((i == style.unwrap_or(g.default_style)) as u8 as f32);
-    }
-    let y = g.run(&x);
+pub fn guess(g: &Mlp, f: &Feats, style: Option<usize>) -> Sliders {
+    let y = g.run(&g.input(f, style, None, &["fp", "tone", "style"]));
     let mut s = [0f32; 10];
     for k in 0..10 {
         s[k] = y.get(k).copied().unwrap_or(0.0) / if k == 0 { 20.0 } else { 1.0 };
@@ -194,10 +367,16 @@ fn clamp(mut s: Sliders) -> Sliders {
     s
 }
 
-pub fn rate(r: &Mlp, fp: &[f32], cand: &[f32]) -> f32 {
-    let mut x = fp.to_vec();
-    x.extend_from_slice(cand);
-    r.run(&x).first().copied().unwrap_or(0.0)
+pub fn rate(r: &Mlp, f: &Feats, cand: &image::RgbImage) -> f32 {
+    r.run(&r.input(f, None, Some(cand), &["fp", "cand"])).first().copied().unwrap_or(0.0)
+}
+
+/// Temperature and tint from the white balance network.
+pub fn white_balance(m: &Mlp, f: &Feats, style: Option<usize>) -> (f32, f32) {
+    let y = m.run(&m.input(f, style, None, &["fp", "tone", "neutral", "colour"]));
+    let t = Knob::ALL[6].range();
+    let i = Knob::ALL[7].range();
+    (y.first().copied().unwrap_or(0.0).clamp(t.0, t.1), y.get(1).copied().unwrap_or(0.0).clamp(i.0, i.1))
 }
 
 /// A tiny deterministic random source (the search gives the same result every time).
@@ -218,14 +397,15 @@ impl Rng {
 /// Render candidates around `starts`, score them with the rater, keep the best and narrow down
 /// around it. `anchor` and `pull` keep the result close to your style: the score is lowered by
 /// `pull` per small step of distance from it.
-pub fn search(geo: &RgbF, is_raw: bool, base: &Edits, rater: &Mlp, fp: &[f32], starts: &[Sliders], anchor: Sliders, pull: f32, budget: usize) -> (Sliders, f32) {
+pub fn search(geo: &RgbF, is_raw: bool, base: &Edits, rater: &Mlp, feats: &Feats, starts: &[Sliders], anchor: Sliders, pull: f32, cfg: &SearchCfg) -> (Sliders, f32) {
+    let budget = cfg.budget;
     use rayon::prelude::*;
     let score = |s: &Sliders| -> f32 {
         let mut e = base.clone();
         s.apply_to(&mut e);
         let img = render8(geo, is_raw, &e);
         let dist: f32 = s.scaled().iter().zip(anchor.scaled()).enumerate().map(|(k, (a, b))| ((a - b) / crate::profiles::small_step(k)).powi(2)).sum::<f32>().sqrt();
-        rate(rater, fp, &describe(&img)) - pull * dist
+        rate(rater, feats, &img) - pull * dist
     };
     let mut rng = Rng(0x5eed_1234_abcd_0001);
     let mut best: Vec<(Sliders, f32)> = starts.par_iter().map(|s| (*s, score(s))).collect();
@@ -238,8 +418,9 @@ pub fn search(geo: &RgbF, is_raw: bool, base: &Edits, rater: &Mlp, fp: &[f32], s
                 let mut s = centre;
                 for k in 0..10 {
                     // move a few sliders at a time, by about one small step
-                    if rng.next() < 0.4 {
-                        s.0[k] += rng.gauss() * scale * crate::profiles::small_step(k) * 1.5 / if k == 0 { 20.0 } else { 1.0 };
+                    let wb = if k == 6 || k == 7 { cfg.wb_scale } else { 1.0 };
+                    if wb > 0.0 && rng.next() < cfg.move_chance {
+                        s.0[k] += rng.gauss() * scale * cfg.scale * wb * crate::profiles::small_step(k) * 1.5 / if k == 0 { 20.0 } else { 1.0 };
                     }
                 }
                 clamp(s).rounded()
@@ -254,44 +435,107 @@ pub fn search(geo: &RgbF, is_raw: bool, base: &Edits, rater: &Mlp, fp: &[f32], s
 }
 
 /// The personal layer's prediction for a photo (from its camera preview), if a profile can edit.
-pub fn personal(head: &EditHead, preview: &Path, algo: &Sliders) -> Option<Sliders> {
+pub fn personal(head: &EditHead, preview: &Path, algo: &Sliders, pro: Option<&Sliders>) -> Option<Sliders> {
     let l = crate::brain::active()?;
     let fp = crate::brain::fingerprint_file(&l, preview, false).ok()?;
-    head.predict_for(&crate::profiles::edit_input(&fp.v, &fp.tone), algo)
+    head.predict_for(&crate::profiles::edit_input(&fp.v, &fp.tone), algo, pro)
+}
+
+/// Auto (Stillscraft model). `small` is the pre-geometry working copy, `base` the current edits
+/// (geometry, masks and detail are kept). Returns the edits and a note for the panel.
+/// The edit networks to use (the installed ones, or another trained set for comparing).
+#[derive(Clone, Default)]
+pub struct EditModels {
+    pub guesser: Option<Arc<Mlp>>,
+    pub rater: Option<Arc<Mlp>>,
+    pub wb: Option<Arc<Mlp>>,
+}
+
+impl EditModels {
+    pub fn installed() -> EditModels {
+        EditModels { guesser: guesser(), rater: rater(), wb: wb_model() }
+    }
+
+    /// Load a set from a folder (not cached).
+    pub fn from_dir(dir: &Path) -> EditModels {
+        let load = |n: &str| {
+            let p = dir.join(n);
+            p.exists().then(|| Mlp::load(&p).ok()).flatten().map(Arc::new)
+        };
+        EditModels { guesser: load("edit-guesser.json"), rater: load("edit-rater.json"), wb: load("edit-wb.json") }
+    }
+
+    fn fingerprint_model(&self) -> Option<Arc<Loaded>> {
+        self.guesser.as_ref().or(self.rater.as_ref()).or(self.wb.as_ref()).and_then(|m| fingerprint_model(m))
+    }
+}
+
+/// What the edit networks need from a photo, worked out once.
+pub struct Prepared {
+    pub algo: Sliders,
+    /// the small working copy with the photo's geometry, for the candidate renders
+    pub geo: RgbF,
+    /// fingerprint and statistics of the neutral render (when there is an image model)
+    pub feats: Option<Feats>,
+    /// a face big enough to edit it like a portrait
+    pub portrait: bool,
+}
+
+pub fn prepare(small: &RgbF, is_raw: bool, base: &Edits, fp: Option<&Loaded>, want_portrait: bool) -> Prepared {
+    let algo = Sliders::of(&crate::auto::algorithmic(small, is_raw, base));
+    let tiny = small.downscaled(SEARCH_EDGE);
+    let geo = pipeline::apply_geometry(&tiny, base);
+    let feats = fp.and_then(|l| {
+        let img = render8(&geo, is_raw, &neutral(base));
+        Some(Feats::of(l.embed(&img).ok()?, &img))
+    });
+    let portrait = want_portrait && feats.is_some() && {
+        let mid = small.downscaled(640);
+        let img = render8(&pipeline::apply_geometry(&mid, base), is_raw, &neutral(base));
+        crate::faces::detect(&img).first().is_some_and(|f| f.area() > 0.01)
+    };
+    Prepared { algo, geo, feats, portrait }
 }
 
 /// Auto (Stillscraft model). `small` is the pre-geometry working copy, `base` the current edits
 /// (geometry, masks and detail are kept). Returns the edits and a note for the panel.
 pub fn auto_edit(small: &RgbF, is_raw: bool, base: &Edits, preview: &Path, style: Option<(&EditHead, f32, &str)>, full_search: bool) -> anyhow::Result<(Edits, String)> {
-    let algo = Sliders::of(&crate::auto::algorithmic(small, is_raw, base));
+    let m = EditModels::installed();
+    let fp = m.fingerprint_model();
+    let want_portrait = m.guesser.as_ref().is_some_and(|g| g.styles.iter().any(|s| s == "ppr10k"));
+    let prep = prepare(small, is_raw, base, fp.as_deref(), want_portrait);
+    auto_edit_with(&prep, is_raw, base, preview, style, full_search, &m)
+}
+
+/// [`auto_edit`] from a prepared photo and a given set of networks.
+pub fn auto_edit_with(prep: &Prepared, is_raw: bool, base: &Edits, preview: &Path, style: Option<(&EditHead, f32, &str)>, full_search: bool, m: &EditModels) -> anyhow::Result<(Edits, String)> {
+    let algo = prep.algo;
     let mut note = Vec::new();
-    let tiny = small.downscaled(SEARCH_EDGE);
-    let geo = pipeline::apply_geometry(&tiny, base);
+    let (g, r, wbm, feats, geo) = (&m.guesser, &m.rater, &m.wb, &prep.feats, &prep.geo);
     // 1. the guesser, from a neutral render
-    let g = guesser();
-    let r = rater();
-    let fp_model = g.as_ref().or(r.as_ref()).and_then(|m| fingerprint_model(m));
-    let neutral_fp = fp_model.as_ref().and_then(|l| {
-        let img = render8(&geo, is_raw, &neutral(base));
-        Some((l.embed(&img).ok()?, crate::brain::tone(&img)))
-    });
     let mut start = algo;
-    if let (Some(g), Some((fp, tone))) = (&g, &neutral_fp) {
+    let mut style_used = None;
+    if let (Some(g), Some(f)) = (g, feats) {
         // portraits are edited like the portrait retouchers (PPR10K), everything else like FiveK
-        let portrait = g.styles.iter().position(|s| s == "ppr10k").filter(|_| {
-            let mid = small.downscaled(640);
-            let img = render8(&pipeline::apply_geometry(&mid, base), is_raw, &neutral(base));
-            crate::faces::detect(&img).first().is_some_and(|f| f.area() > 0.01)
-        });
-        start = guess(g, fp, tone, portrait);
+        let portrait = g.styles.iter().position(|s| s == "ppr10k").filter(|_| prep.portrait);
+        start = guess(g, f, portrait);
+        style_used = portrait;
         note.push(if portrait.is_some() { "guesser (portrait)".to_string() } else { "guesser".to_string() });
     } else {
         note.push("algorithmic base".into());
     }
+    // white balance like the retouchers
+    if let (Some(wm), Some(f)) = (wbm, feats) {
+        let st = style_used.and_then(|i| g.as_ref().and_then(|g| g.styles.get(i))).and_then(|n| wm.styles.iter().position(|s| s == n));
+        let (t, i) = white_balance(wm, f, st);
+        start.0[6] = t;
+        start.0[7] = i;
+        note.push("white balance model".into());
+    }
     // 2. your style
     let mut anchor = start;
     if let Some((head, strength, name)) = style
-        && let Some(p) = personal(head, preview, &algo)
+        && let Some(p) = personal(head, preview, &algo, (start != algo).then_some(&start))
     {
         for k in 0..10 {
             anchor.0[k] = start.0[k] + strength * (p.0[k] - start.0[k]);
@@ -301,12 +545,19 @@ pub fn auto_edit(small: &RgbF, is_raw: bool, base: &Edits, preview: &Path, style
     let mut result = clamp(anchor).rounded();
     // 3. rate candidates
     if full_search
-        && let (Some(r), Some((fp, _))) = (&r, &neutral_fp)
+        && let (Some(r), Some(f)) = (r, feats)
     {
-        let pull = if style.is_some() { 0.15 } else { 0.03 };
-        let (best, _) = search(&geo, is_raw, base, r, fp, &[result, algo.rounded(), start.rounded()], result, pull, 128);
+        let cfg = r.search.clone().unwrap_or_default();
+        let pull = if style.is_some() { cfg.pull_style } else { cfg.pull };
+        // the algorithmic edit as a starting point, with the white balance kept from the guess
+        let mut alt = algo;
+        if cfg.wb_scale < 1.0 {
+            alt.0[6] = result.0[6];
+            alt.0[7] = result.0[7];
+        }
+        let (best, _) = search(geo, is_raw, base, r, f, &[result, alt.rounded(), start.rounded()], result, pull, &cfg);
         result = best;
-        note.push("rated 128 candidates".into());
+        note.push(format!("rated {} candidates", cfg.budget));
     }
     let mut e = base.clone();
     result.rounded().apply_to(&mut e);
@@ -327,6 +578,8 @@ mod tests {
             styles: vec![],
             default_style: 0,
             note: String::new(),
+            inputs: vec![],
+            search: None,
         }
     }
 
@@ -354,7 +607,9 @@ mod tests {
         let r = mlp(vec![Layer { w: vec![w], b: vec![0.0] }], n);
         let img = RgbF { w: 48, h: 32, data: vec![0.05; 48 * 32 * 3] };
         let fp = vec![0f32; 4];
-        let (best, _) = search(&img, false, &Edits::default(), &r, &fp, &[Sliders::default()], Sliders::default(), 0.0, 48);
+        let f = Feats { fp, ..Default::default() };
+        let cfg = SearchCfg { budget: 48, ..Default::default() };
+        let (best, _) = search(&img, false, &Edits::default(), &r, &f, &[Sliders::default()], Sliders::default(), 0.0, &cfg);
         assert!(best.0[0] > 0.3, "{best:?}");
     }
 }

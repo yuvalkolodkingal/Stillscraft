@@ -44,7 +44,7 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 - Presets: nine built in (Natural, Vivid, Matte film, Warm sunset, Cool blue, two B&W, Night sky, Portrait soft) plus your own. Apply one to many photos from the library.
 - Masks: brush, linear and radial gradients, luminance range, colour range, **subject** and **sky**, combined with add / subtract / intersect, each with its own local adjustments.
 - Subject detection runs on-device with a bundled U²-Net model; sky detection is a fast colour and gradient flood fill.
-- **Auto edit**: fully algorithmic, or *Pro edit*: Stillscraft's own model, learned from professional retouchers' edits, guesses the settings and then renders small variations and keeps the best-looking one. With a profile it becomes *My style* and edits like you. No key, no internet.
+- **Auto edit**: fully algorithmic, or *Pro edit*: Stillscraft's own model, learned from professional retouchers' edits, guesses the settings from the photo and its colour statistics, with a separate white balance network. With a profile it becomes *My style* and edits like you. No key, no internet.
 - Before/after split view, unlimited undo, copy and paste settings across photos. Edits are non-destructive.
 
 **Export**
@@ -91,14 +91,25 @@ Stillscraft can learn how *you* cull and edit. Everything runs and stays on your
   says how close it gets. Smart cull then ranks with your culling layer (the hard rules and their reasons stay), and
   *My style* in Develop and in Process folder edits like you. *Strength* blends your style with the baseline;
   profiles can be exported and imported, and refit themselves when the model size changes.
-- **Without a profile** the models still work: `cull-general-<size>.json` ranks photos the way photographers rated
-  the AVA photo-contest set, and `edit-guesser.json` / `edit-rater.json` (with `edit-fingerprint.onnx`) give *Pro edit*,
-  learned from professional retouchers' edits in MIT-Adobe FiveK and PPR10K.
+- **Without a profile** the models still work:
+  - *Smart cull* ranks with `aesthetic.onnx`, DINOv2 fine-tuned on how photographers rated the AVA photo-contest set
+    (puts the better-rated of two test photos first 83% of the time), or `cull-general-<size>.json` without it.
+    `eyes.onnx` (trained on an open/closed eyes set) warns about closed eyes; closed eyes lower a photo's score but do
+    not reject it on their own.
+  - *Pro edit* uses `edit-guesser.json` and `edit-wb.json` (with `edit-fingerprint.onnx`), learned from professional
+    retouchers' edits in MIT-Adobe FiveK and PPR10K. Their settings were chosen by an evolutionary search: 1,311 trained
+    versions, each judged by how close its edits came to the retouchers' on held-back photos. On test photos never used
+    while choosing, it is ΔE 7.3 from the retouchers' portraits (no edit: 15.6, algorithmic Auto: 14.7) and 9.1 on FiveK
+    (no edit: 11.2, algorithmic Auto: 13.9). An optional `edit-rater.json` renders variations and keeps the best rated.
+  - With a profile, *My style* learns your corrections to Pro edit (or to the algorithmic Auto, whichever matches your
+    held-back edits better).
 - **Licences.** FiveK, PPR10K and AVA are for non-commercial research. Models trained on them are not part of this
   repository or its releases; they stay on the computer that trained them.
 
 Headless helpers: `stillscraft --import-history DIR…`, `--train-profile NAME [--size fast|balanced|best]`,
-`--history-stats`, `--try-auto PHOTO [PROFILE]`, and `--dataset` (renders training data for the edit models).
+`--history-stats`, `--try-auto PHOTO [PROFILE]`, `--dataset` (renders training data for the edit models), `--eval-edit`
+(how close the edit models get to the retouchers; `--serve` answers many trained versions quickly) and `--cull-check`
+(how Smart cull agrees with your own picks and rejects).
 
 ## Let an AI assistant run it (MCP and command line)
 

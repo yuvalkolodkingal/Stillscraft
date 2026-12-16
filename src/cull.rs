@@ -3,6 +3,10 @@
 //! Like photo-studio, suggestions are explainable and never applied silently: the UI shows the
 //! reason and only flags images the user has not flagged by hand (`flag_source = cull`).
 
+/// How much the aesthetic model counts against the hand-made score in Smart cull without a profile
+/// (0..1), tuned on hand-culled shoots.
+pub const AESTHETIC_WEIGHT: f32 = 0.5;
+
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -219,8 +223,11 @@ impl Assessment {
     pub fn duplicate(&self) -> bool {
         self.group_size > 1 && !self.best_in_group
     }
+    /// Closed eyes alone do not reject a photo: the check is not reliable enough on real shoots
+    /// (dim and coloured light, tilted heads), so it lowers the score and is shown as a warning,
+    /// and an open-eyed frame of the same moment wins.
     pub fn reject(&self) -> bool {
-        self.blurry || self.closed_eyes || self.bad_exposure || self.duplicate()
+        self.blurry || self.bad_exposure || self.duplicate()
     }
 }
 
@@ -419,6 +426,9 @@ pub fn assess_with(
             let formula = formula_score(m, rel, typical);
             let s = score(i, m, rel, typical, formula).unwrap_or(formula);
             a.score = s.round().clamp(0.0, 100.0) as u8;
+            if a.closed_eyes {
+                a.score = a.score.saturating_sub(15);
+            }
             Some(a)
         })
         .collect();

@@ -482,7 +482,7 @@ fn fingerprints(v: &mut [Entry]) -> Option<std::sync::Arc<crate::brain::Loaded>>
     let _ = crate::brain::activate(crate::brain::Choice::Auto);
     let l = crate::brain::active()?;
     v.par_iter_mut().for_each(|e| {
-        e.fp = crate::brain::fingerprint_file(&l, e.preview_source(), false).ok().map(std::sync::Arc::new);
+        e.fp = crate::brain::fingerprint_file_with(&l, e.preview_source(), false, true).ok().map(std::sync::Arc::new);
     });
     Some(l)
 }
@@ -506,6 +506,9 @@ fn scored_library(paths: &[String], recursive: bool, profile: Option<&str>) -> a
             let head = p.cull.clone().ok_or_else(|| anyhow!("profile {} has no culling layer yet", p.name))?;
             lib.cull_layer = Some((std::sync::Arc::new(head), p.strength));
             how = format!("your profile “{}” with the hand-made score", p.name);
+        } else if crate::brain::aesthetic().is_some() {
+            lib.aesthetic = Some(crate::cull::AESTHETIC_WEIGHT);
+            how = "aesthetic model (fine-tuned on photographers' ratings) with the hand-made score".into();
         } else if let Some(net) = crate::editmodel::cull_general(l.size, &l.manifest.version) {
             lib.general_cull = Some((net, 0.5));
             how = "photographers' ratings model (AVA) with the hand-made score".into();
@@ -731,6 +734,87 @@ fn t_import_history(a: &Value) -> anyhow::Result<Output> {
     anyhow::ensure!(!roots.is_empty(), "give the folders to import from");
     let rep = crate::training::import(&crate::cli::import_items(&roots)).context("import")?;
     Ok(Output::Json(json!({"edits_added": rep.edits, "from_lightroom": rep.from_xmp, "flags_added": rep.flags})))
+}
+
+// ------------------------------------------------------------------ checking the culling
+
+/// `stillscraft --cull-check [FLAGS.jsonl]`: how well Smart cull without a profile agrees with
+/// hand-culled shoots (the training history's picks and rejects by default): for each way of
+/// scoring, how often a pick scores above a reject of the same shoot, and what the cull would do
+/// with them.
+pub fn cull_check(rest: &[String]) -> anyhow::Result<()> {
+    let path = rest.first().map(PathBuf::from).unwrap_or_else(|| dirs::data_dir().unwrap_or_default().join("stillscraft/training/flags.jsonl"));
+    let mut keep: std::collections::HashMap<PathBuf, bool> = Default::default();
+    for l in std::fs::read_to_string(&path)?.lines() {
+        let v: Value = serde_json::from_str(l)?;
+        if let (Some(p), Some(f)) = (v["photo"].as_str(), v["flag"].as_str())
+            && (f == "pick" || f == "reject")
+        {
+            keep.insert(PathBuf::from(p), f == "pick");
+        }
+    }
+    let mut folders: Vec<PathBuf> = keep.keys().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+    folders.sort();
+    folders.dedup();
+    let weights = [0.0f32, 0.25, 0.5, 0.75, 1.0];
+    // (label) -> (pairs right, pairs, picks kept, picks, rejects rejected, rejects)
+    let mut table: Vec<(String, [f64; 6])> = Vec::new();
+    for folder in &folders {
+        let (mut lib, _) = scored_library(&[folder.to_string_lossy().into_owned()], false, None)?;
+        let general = crate::brain::active().and_then(|l| crate::editmodel::cull_general(l.size, &l.manifest.version));
+        let mut configs: Vec<(String, Option<f32>, Option<f32>)> = vec![("hand-made score only".into(), None, None)];
+        if general.is_some() {
+            configs.extend(weights[1..].iter().map(|w| (format!("AVA head {w:.2}"), Some(*w), None)));
+        }
+        if crate::brain::aesthetic().is_some() {
+            configs.extend(weights[1..].iter().map(|w| (format!("aesthetic model {w:.2}"), None, Some(*w))));
+        }
+        for (label, g, a) in configs {
+            lib.general_cull = g.and_then(|w| general.clone().map(|n| (n, w)));
+            lib.aesthetic = a;
+            lib.regroup();
+            let rows: Vec<(f32, bool, bool)> = lib
+                .entries
+                .iter()
+                .filter_map(|e| {
+                    let k = *keep.get(&e.primary)?;
+                    Some((e.assess.as_ref()?.score as f32, k, e.assess.as_ref()?.best_in_group))
+                })
+                .collect();
+            let assess: Vec<Option<crate::cull::Assessment>> = lib.entries.iter().map(|e| e.assess.clone()).collect();
+            let d = crate::cull::decide(&assess, 0.5, None);
+            let mut t = [0f64; 6];
+            for (x, kx, _) in &rows {
+                for (y, ky, _) in &rows {
+                    if *kx && !*ky {
+                        t[1] += 1.0;
+                        t[0] += if x > y { 1.0 } else if x == y { 0.5 } else { 0.0 };
+                    }
+                }
+            }
+            for (e, dec) in lib.entries.iter().zip(&d) {
+                if let Some(k) = keep.get(&e.primary) {
+                    let rejected = matches!(dec, crate::cull::Decision::Reject);
+                    if *k {
+                        t[3] += 1.0;
+                        t[2] += (!rejected) as u8 as f64;
+                    } else {
+                        t[5] += 1.0;
+                        t[4] += rejected as u8 as f64;
+                    }
+                }
+            }
+            match table.iter_mut().find(|r| r.0 == label) {
+                Some(r) => (0..6).for_each(|i| r.1[i] += t[i]),
+                None => table.push((label, t)),
+            }
+        }
+    }
+    println!("{} shoots, {} hand-flagged photos", folders.len(), keep.len());
+    for (label, t) in &table {
+        println!("{label:<24} pick above reject {:>5.1}%   keeps {:>3.0}% of your picks, rejects {:>3.0}% of your rejects", 100.0 * t[0] / t[1].max(1.0), 100.0 * t[2] / t[3].max(1.0), 100.0 * t[4] / t[5].max(1.0));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ the table

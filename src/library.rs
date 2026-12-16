@@ -319,6 +319,8 @@ pub struct Library {
     pub cull_layer: Option<(std::sync::Arc<crate::profiles::CullHead>, f32)>,
     /// with no profile: the general culling model (photographers' ratings) and how much it counts
     pub general_cull: Option<(std::sync::Arc<crate::editmodel::Mlp>, f32)>,
+    /// with no profile: rate with the aesthetic model where photos have its score (how much it counts)
+    pub aesthetic: Option<f32>,
     pub people: Vec<crate::people::Person>,
     pub people_db: crate::people::PeopleDb,
 }
@@ -421,15 +423,22 @@ impl Library {
                     Some((1.0 - s) * formula + s * 100.0 * p)
                 })
             }
-            None => match &self.general_cull {
+            None => match (&self.general_cull, self.aesthetic) {
                 // photographers' rating, as a percentile among the photos with a fingerprint, blended
-                // with the hand-made score; its hard rules (blur, closed eyes) still apply
-                Some((net, strength)) => {
+                // with the hand-made score; its hard rules (blur, closed eyes) still apply. The
+                // aesthetic model's score where photos have one, else the general model's.
+                (Some(_), _) | (None, Some(_)) => {
+                    let use_aesthetic = self.aesthetic.is_some() && self.entries.iter().any(|e| e.fp.as_ref().is_some_and(|f| f.aesthetic.is_some()));
+                    let strength = if use_aesthetic { self.aesthetic.unwrap_or(0.5) } else { self.general_cull.as_ref().map(|g| g.1).unwrap_or(0.5) };
                     let raw: Vec<Option<f32>> = self
                         .entries
                         .iter()
                         .map(|e| {
                             let fp = e.fp.as_ref()?;
+                            if use_aesthetic {
+                                return fp.aesthetic;
+                            }
+                            let net = &self.general_cull.as_ref()?.0;
                             let x: Vec<f32> = fp.v.iter().chain(fp.tone.iter()).copied().collect();
                             net.run(&x).first().copied().filter(|v| v.is_finite())
                         })
@@ -440,10 +449,10 @@ impl Library {
                         .iter()
                         .map(|r| r.map(|v| 100.0 * sorted.partition_point(|x| *x < v) as f32 / sorted.len().saturating_sub(1).max(1) as f32))
                         .collect();
-                    let s = *strength;
+                    let s = strength;
                     crate::cull::assess_with(&metrics, &times, &|i, _m, _rel, _typical, formula| Some((1.0 - s) * formula + s * pct[i]?))
                 }
-                None => crate::cull::assess(&metrics, &times, &self.style),
+                (None, None) => crate::cull::assess(&metrics, &times, &self.style),
             },
         };
         let fallback = crate::cull::bursts(&times, 1000);
