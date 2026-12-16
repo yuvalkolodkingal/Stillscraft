@@ -1,11 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod ai_cull;
 mod app;
 mod auto;
+mod cli;
+mod control;
+mod brain;
 mod collections;
 mod cull;
 mod develop;
+mod editmodel;
 mod edits;
 mod export;
 mod faces;
@@ -22,7 +25,9 @@ mod people;
 mod pipeline;
 mod presets;
 mod process;
+mod profiles;
 mod sidecar;
+mod training;
 mod userdata;
 mod view;
 mod xmp;
@@ -67,6 +72,11 @@ fn install_panic_hook() {
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     install_panic_hook();
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(code) = cli::run(&args) {
+        sidecar::flush();
+        std::process::exit(code);
+    }
     let _ = rustls::crypto::ring::default_provider().install_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

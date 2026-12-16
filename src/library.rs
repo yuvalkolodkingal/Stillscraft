@@ -33,14 +33,14 @@ pub struct Entry {
     pub metrics: Option<Metrics>,
     pub burst: usize,
     pub suggestion: Option<crate::cull::Suggestion>,
-    /// Verdict from the AI cull, if it has been run on this photo.
-    pub ai: Option<crate::ai_cull::Verdict>,
     /// Smart cull assessment (score, group, problems).
     pub assess: Option<crate::cull::Assessment>,
     /// People in this photo (ids into `Library::people`).
     pub people: Vec<usize>,
     /// Keywords (shared with photo-studio's `tags`).
     pub keywords: Vec<String>,
+    /// Fingerprint for the personal models, when a model is installed.
+    pub fp: Option<std::sync::Arc<crate::brain::Fp>>,
 }
 
 impl Entry {
@@ -152,10 +152,10 @@ pub fn build_entries(files: Vec<PathBuf>, first_id: usize) -> Vec<Entry> {
                 metrics: None,
                 burst: 0,
                 suggestion: None,
-                ai: crate::ai_cull::read_stored(&sc),
                 assess: None,
                 people: Vec::new(),
                 keywords: sc.tags(),
+                fp: None,
             });
         };
         if raws.len() == 1 && jpgs.len() == 1 {
@@ -315,6 +315,12 @@ pub struct Library {
     next_id: usize,
     /// What was learned from your own picks and rejects.
     pub style: crate::cull::Style,
+    /// Your personal culling layer and how strongly it counts (0..1), when a profile is active.
+    pub cull_layer: Option<(std::sync::Arc<crate::profiles::CullHead>, f32)>,
+    /// with no profile: the general culling model (photographers' ratings) and how much it counts
+    pub general_cull: Option<(std::sync::Arc<crate::editmodel::Mlp>, f32)>,
+    /// with no profile: rate with the aesthetic model where photos have its score (how much it counts)
+    pub aesthetic: Option<f32>,
     pub people: Vec<crate::people::Person>,
     pub people_db: crate::people::PeopleDb,
 }
@@ -406,7 +412,49 @@ impl Library {
     pub fn regroup(&mut self) {
         let times: Vec<Option<i64>> = self.entries.iter().map(|e| e.meta.as_ref().and_then(|m| m.time_ms)).collect();
         let metrics: Vec<Option<Metrics>> = self.entries.iter().map(|e| e.metrics.clone()).collect();
-        let assess = crate::cull::assess(&metrics, &times, &self.style);
+        let assess = match &self.cull_layer {
+            // your personal layer where the photo has a fingerprint; the hand-made score elsewhere
+            Some((head, strength)) => {
+                let fps: Vec<Option<std::sync::Arc<crate::brain::Fp>>> = self.entries.iter().map(|e| e.fp.clone()).collect();
+                let s = *strength;
+                crate::cull::assess_with(&metrics, &times, &|i, m, rel, typical, formula| {
+                    let fp = fps[i].as_ref()?;
+                    let p = head.predict(&crate::profiles::cull_input(&fp.v, &crate::cull::features(m, rel, typical)));
+                    Some((1.0 - s) * formula + s * 100.0 * p)
+                })
+            }
+            None => match (&self.general_cull, self.aesthetic) {
+                // photographers' rating, as a percentile among the photos with a fingerprint, blended
+                // with the hand-made score; its hard rules (blur, closed eyes) still apply. The
+                // aesthetic model's score where photos have one, else the general model's.
+                (Some(_), _) | (None, Some(_)) => {
+                    let use_aesthetic = self.aesthetic.is_some() && self.entries.iter().any(|e| e.fp.as_ref().is_some_and(|f| f.aesthetic.is_some()));
+                    let strength = if use_aesthetic { self.aesthetic.unwrap_or(0.5) } else { self.general_cull.as_ref().map(|g| g.1).unwrap_or(0.5) };
+                    let raw: Vec<Option<f32>> = self
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            let fp = e.fp.as_ref()?;
+                            if use_aesthetic {
+                                return fp.aesthetic;
+                            }
+                            let net = &self.general_cull.as_ref()?.0;
+                            let x: Vec<f32> = fp.v.iter().chain(fp.tone.iter()).copied().collect();
+                            net.run(&x).first().copied().filter(|v| v.is_finite())
+                        })
+                        .collect();
+                    let mut sorted: Vec<f32> = raw.iter().flatten().copied().collect();
+                    sorted.sort_by(f32::total_cmp);
+                    let pct: Vec<Option<f32>> = raw
+                        .iter()
+                        .map(|r| r.map(|v| 100.0 * sorted.partition_point(|x| *x < v) as f32 / sorted.len().saturating_sub(1).max(1) as f32))
+                        .collect();
+                    let s = strength;
+                    crate::cull::assess_with(&metrics, &times, &|i, _m, _rel, _typical, formula| Some((1.0 - s) * formula + s * pct[i]?))
+                }
+                (None, None) => crate::cull::assess(&metrics, &times, &self.style),
+            },
+        };
         let fallback = crate::cull::bursts(&times, 1000);
         for ((e, a), g) in self.entries.iter_mut().zip(assess).zip(fallback) {
             e.burst = a.as_ref().map(|a| a.group).unwrap_or(1_000_000 + g);

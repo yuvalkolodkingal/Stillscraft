@@ -17,15 +17,14 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 - **Faces and people**: on-device face detection and recognition. Faces are grouped into people you can name; click a person to show only their photos, or sort by person. The info panel zooms in on every face and shows whether the eyes are open.
 - **Buckets**: Selected, Highlights, Closed eyes, Blurry, Duplicates and People, each with a count.
 - **Spray can** (`B` in the grid): drag across thumbnails to paint a flag, rating, label or keyword.
-- **Keywords and categories**, shown in the library panel as filters. **Content tags** (dog, beach, night sky…) from the AI you choose.
+- **Keywords and categories**, shown in the library panel as filters.
 - **Dates**: photos grouped by month and day. Click a day to cull, edit or process just that day. Sort oldest or newest first.
 - **Collections** of hand-picked photos and **smart collections** (a saved filter), like Lightroom Classic.
 - **Lightroom and Capture One sync**: ratings, rejects, labels and keywords go into `.xmp` files next to RAW photos (can be turned off), and existing XMP ratings are read on import.
-- **AI cull** with your own API key: Google Gemini, TypeSafe's Jev decision model (directly or through OpenRouter), or any OpenAI-compatible service (OpenAI, OpenRouter, or a local Ollama / LM Studio).
-  Bursts are sent together so the model picks the best frame. Verdicts are stored in the sidecar and only become flags when you press *Apply*.
+- **Stillscraft's own AI**, all on your computer with no account or key: Smart cull ranks with a model of how photographers rate photos, or with your own profile once it has learned how you cull (see *My style* below).
 
 **Process folder, in one click**
-- Auto cull, AI content tags, categorize (People, Portrait, Group, Landscape, Nature, Sunset, Night, Astro, Indoor, Monochrome, Close-up), auto edit every photo (no AI, or with Jev), and sort the files into `Year/Year-Month-Day` folders.
+- Auto cull, categorize (People, Portrait, Group, Landscape, Nature, Sunset, Night, Astro, Indoor, Monochrome, Close-up), auto edit every photo (algorithmic, *Pro edit*, or in your style), and sort the files into `Year/Year-Month-Day` folders.
 - Sorting into folders moves each photo with its sidecars, and can be undone, even after a restart.
 
 **Photo management**
@@ -40,12 +39,16 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 **Editing**
 - Scene-linear float pipeline: white balance, exposure, contrast, highlights, shadows, whites, blacks, texture, clarity, dehaze, vibrance, saturation.
 - Tone curve, colour mixer (hue, saturation and luminance for 8 colours), black and white with a B&W mix, colour grading of shadows and highlights.
-- Sharpening, noise reduction (luminance and colour), vignette and film grain.
+- Sharpening, vignette and film grain.
+- **Auto noise reduction**, on for every photo: Stillscraft measures the noise in each photo (per brightness, on the
+  full-size file, in about 0.1 s) and cleans it with a wavelet denoiser by as much as it finds. Clean low-ISO photos
+  are left untouched, high-ISO ones are cleaned, shadows more than highlights; edges and texture stay. The *Noise*
+  and *Color noise* sliders add more, and it can be switched off per photo.
 - Crop with aspect presets, straighten, auto straighten, rotate.
 - Presets: nine built in (Natural, Vivid, Matte film, Warm sunset, Cool blue, two B&W, Night sky, Portrait soft) plus your own. Apply one to many photos from the library.
 - Masks: brush, linear and radial gradients, luminance range, colour range, **subject** and **sky**, combined with add / subtract / intersect, each with its own local adjustments.
 - Subject detection runs on-device with a bundled U²-Net model; sky detection is a fast colour and gradient flood fill.
-- **Auto edit**: fully algorithmic (no key, no internet), or *Auto with AI*, where the AI you chose (Gemini, an OpenAI-compatible model, or Jev) decides which settings to change and which way and the algorithms set the amounts.
+- **Auto edit**: fully algorithmic, or *Pro edit*: Stillscraft's own model, learned from professional retouchers' edits, guesses the settings from the photo and its colour statistics, with a separate white balance network. With a profile it becomes *My style* and edits like you. No key, no internet.
 - Before/after split view, unlimited undo, copy and paste settings across photos. Edits are non-destructive.
 
 **Export**
@@ -77,17 +80,69 @@ It reads and writes the same `.ps.json` sidecars, so ratings, flags, labels and 
 | `F11` | Full screen |
 | `F1` | All shortcuts |
 
-## AI cull
+## My style (personal models, on your computer)
 
-Open *AI cull → Settings* in the library panel, choose a provider, paste your key and press *List models for this key* to pick a model.
-Keys are stored only on your computer (`~/.config/stillscraft/ai.json` on Linux, `%APPDATA%\stillscraft\ai.json` on Windows),
-or read from `GEMINI_API_KEY` / `JEV_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY`. Downscaled copies (1024 px by default) of the photos you judge are uploaded to that provider.
+Stillscraft can learn how *you* cull and edit. Everything runs and stays on your computer; nothing is uploaded.
 
-*Test connection* checks the key and model with one tiny request. On OpenRouter, use `typesafe/jev-1.14` (1.13 cannot see photos);
-short names like `jev-1.14` are fixed up, and a Jev model picked under *OpenAI-compatible* is sent to OpenRouter's Decisions API automatically.
+- **History.** Develop records what auto edit suggested next to what you kept, and every pick, reject and rating
+  you set yourself is recorded with its burst (`~/.local/share/stillscraft/training/`, `%APPDATA%\stillscraft\training\`).
+  Smart cull, batch auto edit and pasted settings are never recorded. *Import past work* adds older
+  `.ps.json` edits and Lightroom / Camera Raw XMP develop settings and ratings from the library's folders.
+- **Image models.** Put `fast.onnx`, `balanced.onnx` and/or `best.onnx` with their `.json` manifests in
+  `~/.local/share/stillscraft/models/` (`STILLSCRAFT_MODELS_DIR` overrides it). *Model size: Auto* runs a two-second
+  speed test once and picks the biggest size your computer keeps up with. Without a model, everything works as before.
+- **Profiles.** *Train* fits a small personal layer in seconds on the CPU, checks it on 1 in 5 held-back photos and
+  says how close it gets. Smart cull then ranks with your culling layer (the hard rules and their reasons stay), and
+  *My style* in Develop and in Process folder edits like you. *Strength* blends your style with the baseline;
+  profiles can be exported and imported, and refit themselves when the model size changes.
+- **Without a profile** the models still work:
+  - *Smart cull* ranks with `aesthetic.onnx`, DINOv2 fine-tuned on how photographers rated the AVA photo-contest set
+    (puts the better-rated of two test photos first 83% of the time), or `cull-general-<size>.json` without it.
+    `eyes.onnx` (trained on an open/closed eyes set) warns about closed eyes; closed eyes lower a photo's score but do
+    not reject it on their own.
+  - *Pro edit* uses `edit-guesser.json` and `edit-wb.json` (with `edit-fingerprint.onnx`), learned from professional
+    retouchers' edits in MIT-Adobe FiveK and PPR10K. Their settings were chosen by an evolutionary search: 1,311 trained
+    versions, each judged by how close its edits came to the retouchers' on held-back photos. On test photos never used
+    while choosing, it is ΔE 7.3 from the retouchers' portraits (no edit: 15.6, algorithmic Auto: 14.7) and 9.1 on FiveK
+    (no edit: 11.2, algorithmic Auto: 13.9). An optional `edit-rater.json` renders variations and keeps the best rated.
+  - With a profile, *My style* learns your corrections to Pro edit (or to the algorithmic Auto, whichever matches your
+    held-back edits better).
+- **Licences.** FiveK, PPR10K and AVA are for non-commercial research. Models trained on them are not part of this
+  repository or its releases; they stay on the computer that trained them.
 
-With Jev, each photo gets a keep/maybe/reject decision and a quality level with confidence, and for a burst Jev also picks the best frame;
-image input uses Jev's image mode (`TypeSafe-Danger-Zone-Images`).
+Headless helpers: `stillscraft --import-history DIR…`, `--train-profile NAME [--size fast|balanced|best]`,
+`--history-stats`, `--try-auto PHOTO [PROFILE]`, `--noise PHOTO…` (noise measured and how much auto noise reduction
+cleans), `--try-denoise PHOTO OUT.jpg [X Y]` (before and after at 100%), `--dataset` (renders training data for the edit models), `--eval-edit`
+(how close the edit models get to the retouchers; `--serve` answers many trained versions quickly) and `--cull-check`
+(how Smart cull agrees with your own picks and rejects).
+
+## Let an AI assistant run it (MCP and command line)
+
+Stillscraft has an [MCP](https://modelcontextprotocol.io) server, so an assistant like Claude can cull, rate, edit,
+export and organise your photos for you, and look at them while it works. Add it to Claude Code with
+
+```sh
+claude mcp add --scope user stillscraft -- /path/to/stillscraft --mcp
+```
+
+and ask, for example, *"cull ~/Pictures/2026-12-13 down to about 40 photos, Pro-edit the picks and export them for Instagram"*.
+
+The same tools work from the command line, with JSON output (`stillscraft ctl` lists them):
+
+```sh
+stillscraft ctl list_photos ~/Pictures/shoot --flag pick
+stillscraft ctl smart_cull ~/Pictures/shoot --keep 40 --apply false
+stillscraft ctl auto_edit ~/Pictures/shoot --mode pro --skip-edited true
+stillscraft ctl edit_photos IMG_0001.CR3 --settings '{"exposure": 0.3, "shadows": 20}'
+stillscraft ctl view_photo IMG_0001.CR3 --out look.jpg
+stillscraft ctl export_photos ~/Pictures/shoot --long-edge 2048 --folder ~/Pictures/out
+```
+
+Tools: `list_photos`, `photo_info`, `view_photo`, `set_photos` (rating, flag, label, keywords), `edit_photos`, `auto_edit`
+(pro, my_style or auto), `list_presets`, `apply_preset`, `smart_cull`, `rate_photos`, `export_photos`, `categorize`,
+`organize_folder` / `undo_organize`, `move_photos`, `trash_photos` (to the system Trash), `list_profiles`, `train_profile`
+and `import_history`. Edits are non-destructive and your own picks and rejects are never changed by a cull. The tools write
+the same sidecars as the app: close the folder in the app while an assistant works on it, and open it again afterwards.
 
 ## Download
 

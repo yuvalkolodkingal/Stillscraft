@@ -3,9 +3,7 @@
 //! *Algorithmic*: measures the rendered photo (brightness, clipping, colour cast, contrast,
 //! colourfulness) and solves for the sliders, re-rendering a small copy to check the result.
 //!
-//! *Guided*: a decision model (Jev) looks at the photo and says, per setting, whether to raise
-//! it, lower it or leave it. The algorithms then work out how far to move it, so the amounts
-//! always come from measurements of the image, never from the model.
+//! Stillscraft's own models (expert guesser, your style, rater) build on this in `editmodel`.
 
 use crate::edits::Edits;
 use crate::imgbuf::RgbF;
@@ -258,44 +256,6 @@ pub fn algorithmic(img: &RgbF, is_raw: bool, base: &Edits) -> Edits {
     e
 }
 
-/// Direction the model chose for one setting.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dir {
-    Up,
-    Down,
-    Keep,
-}
-
-/// Guided auto edit: `dirs[k]` (with the model's confidence) says which way each setting should
-/// go; the measured, algorithmic value supplies the amount when it agrees, otherwise a standard
-/// step in the model's direction is used, scaled by the model's confidence.
-pub fn guided(img: &RgbF, is_raw: bool, base: &Edits, dirs: &[(Knob, Dir, f32)]) -> Edits {
-    let algo = algorithmic(img, is_raw, base);
-    let mut e = algo.clone();
-    let mut algo_m = algo.clone();
-    for &(k, d, conf) in dirs {
-        let suggested = *k.get(&mut algo_m);
-        let conf = conf.clamp(0.3, 1.0);
-        let v = match d {
-            Dir::Keep => 0.0,
-            Dir::Up if suggested > 0.0 => suggested,
-            Dir::Down if suggested < 0.0 => suggested,
-            Dir::Up => k.step() * conf,
-            Dir::Down => -k.step() * conf,
-        };
-        let (lo, hi) = k.range();
-        *k.get(&mut e) = v.clamp(lo, hi);
-    }
-    e.exposure = (e.exposure * 20.0).round() / 20.0;
-    for k in Knob::ALL {
-        if k != Knob::Exposure {
-            let v = k.get(&mut e);
-            *v = v.round();
-        }
-    }
-    e
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,12 +293,5 @@ mod tests {
         let before = measure(&render_small(&warm, false, &Edits::default())).cast_rb;
         let after = measure(&render_small(&warm, false, &e)).cast_rb;
         assert!((after.0 - after.1).abs() < (before.0 - before.1).abs());
-    }
-
-    #[test]
-    fn guided_follows_the_models_direction() {
-        let img = scene(1.0, [1.0; 3]);
-        let e = guided(&img, false, &Edits::default(), &[(Knob::Vibrance, Dir::Down, 1.0), (Knob::Exposure, Dir::Keep, 0.9), (Knob::Shadows, Dir::Up, 0.5)]);
-        assert!(e.vibrance < 0.0 && e.exposure == 0.0 && e.shadows > 0.0, "{e:?}");
     }
 }

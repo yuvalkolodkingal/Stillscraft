@@ -17,7 +17,7 @@ use crate::library::{Change, Entry, Filter, FlagFilter, Library, SortBy};
 use crate::sidecar::{Flag, Label};
 use crate::view::{Zoom, paint_image};
 
-mod ai;
+mod brain_ui;
 mod panels;
 mod manage_ui;
 mod process_ui;
@@ -45,6 +45,8 @@ struct Persist {
     no_xmp: bool,
     #[serde(default)]
     newest_first: bool,
+    #[serde(default)]
+    brain: brain_ui::BrainPersist,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -124,7 +126,7 @@ pub struct StillscraftApp {
     pub last_grid_cols: usize,
     /// `STILLSCRAFT_VIEW=loupe|compare|develop` opens that view once photos are loaded.
     start_view: Option<View>,
-    ai: ai::AiUi,
+    brain: brain_ui::BrainUi,
     cull: CullUi,
     /// photos whose thumbnails show a person's face in the People list
     people_covers: HashSet<usize>,
@@ -254,7 +256,7 @@ impl StillscraftApp {
                 Ok("develop") => Some(View::Develop),
                 _ => None,
             },
-            ai: ai::AiUi::default(),
+            brain: brain_ui::BrainUi { persist: persist.brain.clone(), ..Default::default() },
             cull: CullUi { selectivity: 0.5, use_target: false, target: 50 },
             people_covers: HashSet::new(),
             renaming: None,
@@ -270,6 +272,7 @@ impl StillscraftApp {
         crate::library::WRITE_XMP.store(!persist.no_xmp, std::sync::atomic::Ordering::Relaxed);
         app.lib.style = crate::cull::Style::load();
         app.lib.people_db = crate::people::PeopleDb::load();
+        app.start_brain();
         // folders from the last session, plus any given on the command line
         let mut folders = persist.folders;
         for a in std::env::args().skip(1) {
@@ -385,6 +388,7 @@ impl StillscraftApp {
                         }
                     }
                 }
+                Done::Fingerprint { id, fp, model } => self.on_fingerprint(id, fp, model),
                 Done::Loupe { id, img, full_size, full } => {
                     budget -= 4;
                     let tex = ctx.load_texture(format!("l{id}{}", if full { "f" } else { "" }), to_color_image(&img), tex_options());
@@ -432,6 +436,7 @@ impl StillscraftApp {
         } else if self.regroup_pending {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        self.poll_brain();
         for err in crate::sidecar::take_errors().into_iter().take(1) {
             self.toast(format!("Could not save: {err}"));
         }
@@ -534,6 +539,9 @@ impl StillscraftApp {
             if ids.iter().all(|id| self.lib.get(*id).is_some_and(|e| e.label == l)) { Label::None } else { l }
         });
         let (undo, errors) = self.lib.apply(&ids, rating, flag.map(|f| (f, "user")), label);
+        if rating.is_some() || flag.is_some() {
+            self.record_flags(&ids);
+        }
         self.undo.push(undo);
         self.redo.clear();
         if let Some(e) = errors.first() {
@@ -557,6 +565,32 @@ impl StillscraftApp {
         }
     }
 
+    /// Add your own picks, rejects and ratings to the training history, with their burst.
+    fn record_flags(&self, ids: &[usize]) {
+        let mut by_group: HashMap<usize, Vec<PathBuf>> = HashMap::new();
+        let wanted: HashSet<usize> = ids.iter().filter_map(|id| self.lib.get(*id).map(|e| e.burst)).collect();
+        for e in &self.lib.entries {
+            if wanted.contains(&e.burst) {
+                by_group.entry(e.burst).or_default().push(e.primary.clone());
+            }
+        }
+        let t = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let recs = ids
+            .iter()
+            .filter_map(|id| self.lib.get(*id))
+            .map(|e| crate::training::FlagRecord {
+                time: t.clone(),
+                photo: e.primary.clone(),
+                preview: e.preview_source().to_path_buf(),
+                flag: crate::training::flag_name(e.flag).into(),
+                rating: e.rating,
+                group: by_group.get(&e.burst).filter(|g| g.len() > 1).cloned().unwrap_or_default(),
+                source: "user".into(),
+            })
+            .collect();
+        crate::training::record_flags(recs);
+    }
+
     fn undo(&mut self, redo: bool) {
         let (from, to) = if redo { (&mut self.redo, &mut self.undo) } else { (&mut self.undo, &mut self.redo) };
         if let Some(changes) = from.pop() {
@@ -566,6 +600,13 @@ impl StillscraftApp {
                 .collect();
             to.push(current);
             let errs = self.lib.restore(&changes);
+            // the history must not keep a flag you took back (smart cull's flags are never recorded)
+            let mine: Vec<usize> = changes
+                .iter()
+                .map(|c| c.id)
+                .filter(|id| self.lib.get(*id).is_some_and(|e| e.flag_source.as_deref().is_none_or(|s| s == "user")))
+                .collect();
+            self.record_flags(&mine);
             self.order_dirty = true;
             self.toast(if errs.is_empty() { if redo { "Redone" } else { "Undone" }.to_string() } else { errs[0].clone() });
         }
@@ -851,10 +892,13 @@ impl StillscraftApp {
     /// about them, and the next visit reads the sidecar again (so edits made elsewhere meanwhile,
     /// like pasted settings or a batch auto edit, are not overwritten by an old session).
     pub(crate) fn close_develop(&mut self) {
-        if let Some(mut d) = self.develop.take()
-            && let Some(edited) = d.flush()
-        {
-            self.mark_edited(d.id, edited);
+        if let Some(mut d) = self.develop.take() {
+            if let Some(edited) = d.flush() {
+                self.mark_edited(d.id, edited);
+            }
+            if let Some(r) = d.history_record() {
+                crate::training::record_edit(r);
+            }
         }
     }
 
@@ -926,6 +970,7 @@ impl eframe::App for StillscraftApp {
                 metadata: s.metadata,
             }),
             newest_first: self.sort == SortBy::Newest,
+            brain: self.brain.persist.clone(),
             no_xmp: !crate::library::WRITE_XMP.load(std::sync::atomic::Ordering::Relaxed),
         };
         eframe::set_value(storage, eframe::APP_KEY, &p);
@@ -936,7 +981,6 @@ impl eframe::App for StillscraftApp {
         let ctx = ui.ctx().clone();
         let _slow = SlowFrame(frame_start);
         self.poll(&ctx);
-        self.poll_ai();
         self.poll_process();
         self.poll_manage();
         self.keys(&ctx);
@@ -970,7 +1014,6 @@ impl eframe::App for StillscraftApp {
         }
         self.export_window(&ctx);
         self.help_window(&ctx);
-        self.ai_settings_window(&ctx);
         self.process_window(&ctx);
         self.manage_windows(&ctx);
         self.prefetch();
@@ -989,7 +1032,7 @@ impl eframe::App for StillscraftApp {
                 self.toast = None;
             }
         }
-        if self.scanning > 0 || self.pool.pending_count() > 0 || self.ai.running || self.process.run.is_some() {
+        if self.scanning > 0 || self.pool.pending_count() > 0 || self.process.run.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

@@ -25,6 +25,17 @@ const RAW_BASELINE_EV: f32 = 0.5;
 pub struct AiMasks {
     pub subject: Option<Plane>,
     pub sky: Option<Plane>,
+    /// Noise of the photo, measured on the full-size photo before any edit and scaled to this
+    /// image's size; without it, noise reduction measures the image itself.
+    pub noise: Option<crate::looks::Noise>,
+}
+
+impl AiMasks {
+    /// Measure the noise of `full` (the unedited full-size photo) for renders of `copy` (a smaller
+    /// copy of it, before any rotation or crop).
+    pub fn noise_for(full: &RgbF, copy: &RgbF) -> crate::looks::Noise {
+        crate::looks::measure_noise(full).downscaled(full.w.max(full.h) as f32 / copy.w.max(copy.h).max(1) as f32)
+    }
 }
 
 /// 90° turns, straighten and crop, in that order. Mask coordinates refer to the result.
@@ -221,7 +232,7 @@ pub fn render(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks) -> RgbF {
 /// Like [`render`], and also returns the coverage of mask layer `show_mask` (for the overlay),
 /// computed exactly as the pipeline uses it.
 pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: Option<usize>) -> (RgbF, Option<Plane>) {
-    let out = scene_stage(img, is_raw, e);
+    let out = scene_stage(img, is_raw, e, ai.noise.as_ref());
     let bases = needs_bases(e).then(|| make_bases(&out));
     finish(out, bases.as_ref(), is_raw, e, ai, show_mask)
 }
@@ -231,7 +242,7 @@ pub fn render_ext(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: 
 /// (highlights, contrast, colour, masks…) skips this part, which is the slowest one.
 #[derive(Default)]
 pub struct StageCache {
-    key: Option<[u32; 7]>,
+    key: Option<[u32; 8]>,
     out: Option<RgbF>,
     bases: Option<Bases>,
 }
@@ -242,15 +253,15 @@ impl StageCache {
     }
 }
 
-fn stage_key(is_raw: bool, e: &Edits) -> [u32; 7] {
-    [e.temperature.to_bits(), e.tint.to_bits(), e.exposure.to_bits(), e.nr_luma.to_bits(), e.nr_chroma.to_bits(), e.dehaze.to_bits(), is_raw as u32]
+fn stage_key(is_raw: bool, e: &Edits) -> [u32; 8] {
+    [e.temperature.to_bits(), e.tint.to_bits(), e.exposure.to_bits(), e.nr_luma.to_bits(), e.nr_chroma.to_bits(), e.dehaze.to_bits(), is_raw as u32, e.nr_auto as u32]
 }
 
 /// [`render_ext`] reusing `cache`. The cache belongs to one source image: clear it when `img` changes.
 pub fn render_cached(img: &RgbF, is_raw: bool, e: &Edits, ai: &AiMasks, show_mask: Option<usize>, cache: &mut StageCache) -> (RgbF, Option<Plane>) {
     let key = stage_key(is_raw, e);
     if cache.key != Some(key) || cache.out.as_ref().is_none_or(|o| (o.w, o.h) != (img.w, img.h)) {
-        *cache = StageCache { key: Some(key), out: Some(scene_stage(img, is_raw, e)), bases: None };
+        *cache = StageCache { key: Some(key), out: Some(scene_stage(img, is_raw, e, ai.noise.as_ref())), bases: None };
     }
     let Some(stage) = cache.out.as_ref() else { unreachable!() };
     if needs_bases(e) && cache.bases.is_none() {
@@ -276,8 +287,7 @@ fn make_bases(out: &RgbF) -> Bases {
 }
 
 /// Steps 1 and 1b: white balance, exposure, noise reduction and dehaze, on scene values.
-fn scene_stage(img: &RgbF, is_raw: bool, e: &Edits) -> RgbF {
-    let scale = img.w.max(img.h) as f32 / 2000.0;
+pub fn scene_stage(img: &RgbF, is_raw: bool, e: &Edits, noise: Option<&crate::looks::Noise>) -> RgbF {
     let mut out = img.clone();
 
     // 1. white balance shift and exposure (one gain per channel)
@@ -294,9 +304,8 @@ fn scene_stage(img: &RgbF, is_raw: bool, e: &Edits) -> RgbF {
     }
 
     // 1b. noise reduction and dehaze, on scene values before any tone work
-    if e.nr_luma > 0.0 || e.nr_chroma > 0.0 {
-        crate::looks::denoise(&mut out, e.nr_luma, e.nr_chroma, scale);
-    }
+    let noise = noise.map(|n| n.with_gain((g[0] + 2.0 * g[1] + g[2]) / 4.0));
+    crate::looks::denoise(&mut out, noise, e.nr_auto, e.nr_luma, e.nr_chroma);
     if e.dehaze != 0.0 {
         crate::looks::dehaze(&mut out, e.dehaze / 100.0);
     }

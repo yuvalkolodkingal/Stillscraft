@@ -23,6 +23,8 @@ pub enum JobKind {
     Full,
     Thumb,
     Meta,
+    /// the photo's fingerprint for the personal models (needs an installed model)
+    Fingerprint,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +41,7 @@ pub enum Done {
     Thumb { id: usize, img: image::RgbImage, metrics: Option<Metrics> },
     Loupe { id: usize, img: image::RgbImage, full_size: (u32, u32), full: bool },
     Meta { id: usize, meta: Meta },
+    Fingerprint { id: usize, fp: std::sync::Arc<crate::brain::Fp>, model: String },
     Failed { id: usize, kind: JobKind, error: String },
 }
 
@@ -78,6 +81,7 @@ fn thumb_key(job: &Job) -> String {
     h.update(&t.to_le_bytes());
     h.update(&s.to_le_bytes());
     h.update(&THUMB_VERSION.to_le_bytes());
+    h.update(crate::faces::eye_check_version().as_bytes());
     if job.edited {
         let sc = crate::sidecar::sidecar_path(&job.primary);
         let (t, s) = mtime(&sc);
@@ -94,7 +98,9 @@ pub fn render_edited(primary: &Path, max_edge: usize) -> anyhow::Result<image::R
     let (edits, _) = crate::edits::Edits::from_stack(&sc.stack());
     let slot = crate::formats::decode_slot();
     let (lin, is_raw) = crate::formats::load_linear(primary)?;
-    let lin = if max_edge > 0 { lin.downscaled(max_edge) } else { lin };
+    let small = if max_edge > 0 { lin.downscaled(max_edge) } else { lin.clone() };
+    let noise = crate::pipeline::AiMasks::noise_for(&lin, &small);
+    let lin = small;
     if max_edge > 0 {
         drop(slot); // the rest works on the small copy
     }
@@ -102,6 +108,7 @@ pub fn render_edited(primary: &Path, max_edge: usize) -> anyhow::Result<image::R
     let ai = crate::pipeline::AiMasks {
         subject: edits.masks.iter().any(|m| m.parts.iter().any(|p| p.shape == crate::masks::Shape::Subject)).then(|| crate::ml::subject_mask(&geo)),
         sky: edits.masks.iter().any(|m| m.parts.iter().any(|p| p.shape == crate::masks::Shape::Sky)).then(|| crate::ml::sky_mask(&geo)),
+        noise: Some(noise),
     };
     Ok(crate::pipeline::to_rgb8(&crate::pipeline::render(&geo, is_raw, &edits, &ai)))
 }
@@ -139,6 +146,12 @@ fn run(job: &Job) -> Done {
             let full = job.kind == JobKind::Full;
             let pv = crate::formats::load_preview(&job.preview_src, if full { 0 } else { job.max_edge }, true)?;
             Ok(Done::Loupe { id, img: pv.img, full_size: pv.full_size, full })
+        }
+        JobKind::Fingerprint => {
+            let l = crate::brain::active().ok_or_else(|| anyhow::anyhow!("no fingerprint model"))?;
+            let want = crate::brain::WANT_AESTHETIC.load(std::sync::atomic::Ordering::Relaxed);
+            let fp = crate::brain::fingerprint_file_with(&l, &job.preview_src, false, want)?;
+            Ok(Done::Fingerprint { id, fp: std::sync::Arc::new(fp), model: l.manifest.version.clone() })
         }
         JobKind::Meta => {
             let mut m = crate::meta::read(&job.preview_src);

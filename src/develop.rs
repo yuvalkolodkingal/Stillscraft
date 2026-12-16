@@ -80,6 +80,9 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
     drop(_slot);
     let full = Arc::new(full);
     let work = Arc::new(full.downscaled(WORK_EDGE));
+    // noise is measured once, on the full-size photo, and scaled to the preview
+    let noise_full = crate::looks::measure_noise(&full);
+    let noise_work = noise_full.downscaled(full.w.max(full.h) as f32 / work.w.max(work.h) as f32);
     let small = Arc::new(work.downscaled(crate::auto::AUTO_EDGE * 2));
     let _ = tx.send(Out::Loaded { w: full.w, h: full.h, is_raw, small });
     repaint();
@@ -113,7 +116,7 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
             let src = if req.full { &full } else { &work };
             c.geo = Some(Arc::new(pipeline::apply_geometry(src, &req.edits)));
             c.key = key;
-            c.ai = AiMasks::default();
+            c.ai = AiMasks { noise: Some(if req.full { noise_full.clone() } else { noise_work.clone() }), ..AiMasks::default() };
             c.ai_subject_done = false;
             c.ai_sky_done = false;
             c.stage.clear();
@@ -133,7 +136,7 @@ fn worker_inner(path: &std::path::Path, rx: &Receiver<Req>, tx: &Sender<Out>, re
             c.ai_sky_done = true;
         }
         let edits = if req.before {
-            Edits { turns: req.edits.turns, angle: req.edits.angle, crop: req.edits.crop, ..Edits::default() }
+            Edits { turns: req.edits.turns, angle: req.edits.angle, crop: req.edits.crop, nr_auto: false, ..Edits::default() }
         } else {
             req.edits.clone()
         };
@@ -189,7 +192,12 @@ enum Handle {
 pub struct Develop {
     pub id: usize,
     primary: PathBuf,
+    /// what the fingerprint is taken from (the camera JPEG of a RAW+JPEG pair)
+    preview: PathBuf,
     name: String,
+    /// sliders when the session opened, and the last auto edit suggestion (for the training history)
+    opened: crate::training::Sliders,
+    auto_used: Option<crate::training::Suggestion>,
     tx: Sender<Req>,
     rx: Receiver<Out>,
     pub edits: Edits,
@@ -236,8 +244,8 @@ pub struct Develop {
     small: Option<Arc<RgbF>>,
     auto_rx: Option<Receiver<Result<(Edits, String), String>>>,
     auto_note: Option<String>,
-    /// AI settings from the app (for Auto with Jev)
-    pub ai_settings: Option<crate::ai_cull::AiSettings>,
+    /// the active profile's editing layer, its strength and name (for Auto in my style)
+    pub style: Option<(std::sync::Arc<crate::profiles::EditHead>, f32, String)>,
     hsl_tab: usize,
     presets: Vec<crate::presets::Preset>,
     preset_name: String,
@@ -264,7 +272,10 @@ impl Develop {
         Develop {
             id: e.id,
             primary: e.primary.clone(),
+            preview: e.preview_source().to_path_buf(),
             name: e.name.clone(),
+            opened: crate::training::Sliders::of(&edits),
+            auto_used: None,
             tx,
             rx,
             edits,
@@ -307,7 +318,7 @@ impl Develop {
             small: None,
             auto_rx: None,
             auto_note: None,
-            ai_settings: None,
+            style: None,
             hsl_tab: 0,
             presets: crate::presets::all(),
             preset_name: String::new(),
@@ -332,6 +343,30 @@ impl Develop {
                 None
             }
         }
+    }
+
+    /// What this session teaches the personal editing model: recorded when you changed the main
+    /// sliders or tried auto edit (even when you then undid it: that says the suggestion was wrong).
+    pub fn history_record(&self) -> Option<crate::training::EditRecord> {
+        let fin = crate::training::Sliders::of(&self.edits);
+        if fin == self.opened && self.auto_used.is_none() {
+            return None;
+        }
+        Some(crate::training::EditRecord {
+            time: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+            photo: self.primary.clone(),
+            preview: self.preview.clone(),
+            source: "develop".into(),
+            opened: Some(self.opened),
+            auto: self.auto_used.clone(),
+            final_: fin,
+            unknown: Vec::new(),
+            extra: [("Texture", self.edits.texture), ("Dehaze", self.edits.dehaze), ("Saturation", self.edits.saturation)]
+                .into_iter()
+                .filter(|(_, v)| *v != 0.0)
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        })
     }
 
     fn save(&self) -> anyhow::Result<()> {
@@ -455,6 +490,8 @@ impl Develop {
             self.status = None;
             match r {
                 Ok((e, note)) => {
+                    let mode = if note.starts_with("Stillscraft model") { "model" } else { "algorithmic" };
+                    self.auto_used = Some(crate::training::Suggestion { mode: mode.into(), sliders: crate::training::Sliders::of(&e) });
                     self.checkpoint();
                     self.edits = e;
                     self.changed();
@@ -525,43 +562,38 @@ impl Develop {
         }
     }
 
-    /// Run auto edit in the background; `with_jev` asks Jev which way to move each setting.
-    fn start_auto(&mut self, ctx: &egui::Context, with_jev: bool) {
+    /// Auto (Stillscraft model): guesser, your style and the rater, in the background.
+    fn start_model_auto(&mut self, ctx: &egui::Context) {
         let Some(small) = self.small.clone() else { return };
         let (tx, rx) = unbounded();
         self.auto_rx = Some(rx);
         self.auto_note = None;
-        self.status = Some(if with_jev { "Asking the AI how to edit…".into() } else { "Auto editing…".into() });
+        self.status = Some("Auto editing in your style…".into());
         let base = self.edits.clone();
         let is_raw = self.is_raw;
-        let settings = self.ai_settings.clone();
+        let preview = self.preview.clone();
+        let style = self.style.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = (|| -> Result<(Edits, String), String> {
-                if !with_jev {
-                    return Ok((crate::auto::algorithmic(&small, is_raw, &base), "Auto: algorithmic".into()));
-                }
-                let s = settings.ok_or("Add an AI key in AI cull settings first")?;
-                // show Jev the photo with tone and colour reset, so its answers are about the photo
-                let mut neutral = base.clone();
-                for k in crate::auto::Knob::ALL {
-                    *k.get(&mut neutral) = 0.0;
-                }
-                let geo = pipeline::apply_geometry(&small, &neutral);
-                let img = pipeline::to_rgb8(&pipeline::render(&geo, is_raw, &neutral, &AiMasks::default()));
-                let mut jpeg = Vec::new();
-                image::codecs::jpeg::JpegEncoder::new_with_quality(std::io::Cursor::new(&mut jpeg), 88).encode_image(&img).map_err(|e| e.to_string())?;
-                let who = s.label();
-                let dirs = crate::ai_cull::edit_directions(&s, &jpeg).map_err(|e| format!("{who}: {e:#}"))?;
-                let note = dirs
-                    .iter()
-                    .filter(|d| d.1 != crate::auto::Dir::Keep)
-                    .map(|(k, d, c)| format!("{} {} ({:.0}%)", k.name(), if *d == crate::auto::Dir::Up { "up" } else { "down" }, c * 100.0))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let note = if note.is_empty() { format!("{who}: keep everything as it is") } else { format!("{who}: {note}") };
-                Ok((crate::auto::guided(&small, is_raw, &base, &dirs), note))
-            })();
+            let st = style.as_ref().map(|(h, s, n)| (h.as_ref(), *s, n.as_str()));
+            let r = crate::editmodel::auto_edit(&small, is_raw, &base, &preview, st, true).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Run the algorithmic auto edit in the background.
+    fn start_auto(&mut self, ctx: &egui::Context) {
+        let Some(small) = self.small.clone() else { return };
+        let (tx, rx) = unbounded();
+        self.auto_rx = Some(rx);
+        self.auto_note = None;
+        self.status = Some("Auto editing…".into());
+        let base = self.edits.clone();
+        let is_raw = self.is_raw;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let r: Result<(Edits, String), String> = Ok((crate::auto::algorithmic(&small, is_raw, &base), "Auto: algorithmic".into()));
             let _ = tx.send(r);
             ctx.request_repaint();
         });
@@ -728,18 +760,21 @@ impl Develop {
             let busy = self.auto_rx.is_some() || self.small.is_none();
             if ui.add_enabled(!busy, egui::Button::new("Auto")).on_hover_text("Algorithmic auto edit: exposure, white balance, tone and colour from measurements").clicked() {
                 let ctx = ui.ctx().clone();
-                self.start_auto(&ctx, false);
+                self.start_auto(&ctx);
             }
-            let ready = self.ai_settings.as_ref().is_some_and(|s| s.edit_ready());
-            let who = self.ai_settings.as_ref().map(|s| s.label()).unwrap_or_else(|| "AI".into());
+            let can = self.style.is_some() || crate::editmodel::guesser().is_some();
+            let (label, hover) = match &self.style {
+                Some(s) => ("My style", format!("Stillscraft's own model: a first guess from professional retouchers' edits, pulled towards your profile “{}”, then small variations are rendered and the best-looking one is kept", s.2)),
+                None => ("Pro edit", "Stillscraft's own model, learned from edits by professional retouchers (MIT-Adobe FiveK and PPR10K): a first guess, then small variations are rendered and the best-looking one is kept. Train a profile in My style to make it edit like you.".to_string()),
+            };
             if ui
-                .add_enabled(!busy && ready, egui::Button::new("Auto with AI"))
-                .on_hover_text(format!("{who} decides which settings to change and which way; the algorithms set the amounts. Change the AI in AI cull settings."))
-                .on_disabled_hover_text("Add an AI key (Gemini, OpenAI-compatible or Jev) in AI cull settings")
+                .add_enabled(!busy && can, egui::Button::new(label))
+                .on_hover_text(hover)
+                .on_disabled_hover_text("Train a profile in My style (library panel) first")
                 .clicked()
             {
                 let ctx = ui.ctx().clone();
-                self.start_auto(&ctx, true);
+                self.start_model_auto(&ctx);
             }
         });
         if let Some(n) = &self.auto_note {
@@ -826,6 +861,12 @@ impl Develop {
         });
         egui::CollapsingHeader::new(RichText::new("Detail").strong()).default_open(false).show(ui, |ui| {
             self.slider(ui, "Sharpening", |e| &mut e.sharpen, 0.0..=150.0, 0);
+            let mut auto = self.edits.nr_auto;
+            if ui.checkbox(&mut auto, "Auto noise reduction").on_hover_text("Measures the noise in the photo and cleans it by as much as it finds; clean photos are left alone. The sliders add more.").changed() {
+                self.checkpoint();
+                self.edits.nr_auto = auto;
+                self.changed();
+            }
             self.slider(ui, "Noise", |e| &mut e.nr_luma, 0.0..=100.0, 0);
             self.slider(ui, "Color noise", |e| &mut e.nr_chroma, 0.0..=100.0, 0);
         });

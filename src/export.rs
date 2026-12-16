@@ -224,6 +224,7 @@ pub fn export_one(item: &Item, seq: usize, s: &Settings) -> anyhow::Result<Vec<P
     let ai = crate::pipeline::AiMasks {
         subject: needs(crate::masks::Shape::Subject).then(|| crate::ml::subject_mask(&geo)),
         sky: needs(crate::masks::Shape::Sky).then(|| crate::ml::sky_mask(&geo)),
+        noise: None,
     };
     let mut out = crate::pipeline::render(&geo, is_raw, &edits, &ai);
     drop(geo);
