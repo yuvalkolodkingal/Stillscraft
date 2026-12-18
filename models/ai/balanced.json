@@ -1,0 +1,17 @@
+{
+ "name": "balanced",
+ "timm_id": "mobilenetv4_conv_medium.e500_r224_in1k",
+ "version": "mobilenetv4_conv_medium.e500_r224_in1k#base",
+ "side": 224,
+ "dim": 1280,
+ "mean": [
+  0.485,
+  0.456,
+  0.406
+ ],
+ "std": [
+  0.229,
+  0.224,
+  0.225
+ ]
+}

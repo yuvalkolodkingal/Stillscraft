@@ -252,7 +252,7 @@ fn sharpness(img: &image::RgbImage, r: [f32; 4]) -> f32 {
 pub fn eye_model() -> Option<std::sync::Arc<crate::brain::Loaded>> {
     static M: OnceLock<Option<std::sync::Arc<crate::brain::Loaded>>> = OnceLock::new();
     M.get_or_init(|| {
-        crate::brain::models_dir().join("eyes.onnx").exists().then(|| crate::brain::load_stem("eyes", crate::brain::Size::Fast).inspect_err(|e| log::warn!("eye model: {e:#}")).ok()).flatten().map(std::sync::Arc::new)
+        crate::brain::model_file("eyes.onnx").exists().then(|| crate::brain::load_stem("eyes", crate::brain::Size::Fast).inspect_err(|e| log::warn!("eye model: {e:#}")).ok()).flatten().map(std::sync::Arc::new)
     })
     .clone()
 }

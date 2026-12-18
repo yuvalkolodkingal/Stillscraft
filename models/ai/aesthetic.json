@@ -1,0 +1,34 @@
+{
+ "name": "aesthetic",
+ "timm_id": "vit_small_patch14_dinov2.lvd142m",
+ "version": "aesthetic-ava-0779e586",
+ "side": 224,
+ "dim": 1,
+ "mean": [
+  0.485,
+  0.456,
+  0.406
+ ],
+ "std": [
+  0.229,
+  0.224,
+  0.225
+ ],
+ "test": {
+  "test_photos": 5110,
+  "spearman": 0.672,
+  "better_photo_first": 0.832,
+  "validation_spearman": 0.676,
+  "cfg": {
+   "lr": 3e-05,
+   "lr_head": 0.001,
+   "decay": 0.75,
+   "wd": 0.05,
+   "epochs": 5,
+   "bs": 48,
+   "drop_path": 0.0,
+   "rank": 0.0,
+   "seed": 5
+  }
+ }
+}

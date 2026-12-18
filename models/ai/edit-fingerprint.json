@@ -1,0 +1,17 @@
+{
+ "name": "best",
+ "timm_id": "vit_small_patch14_dinov2.lvd142m",
+ "version": "vit_small_patch14_dinov2.lvd142m#base",
+ "side": 224,
+ "dim": 384,
+ "mean": [
+  0.485,
+  0.456,
+  0.406
+ ],
+ "std": [
+  0.229,
+  0.224,
+  0.225
+ ]
+}

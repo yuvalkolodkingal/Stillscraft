@@ -810,14 +810,13 @@ pub fn algorithmic_cached(photo: &Path) -> anyhow::Result<crate::training::Slide
 /// Pro edit's guess for a photo (no search: the guesser and the white balance network), cached per
 /// file and per version of the edit models. None when they are not installed.
 pub fn pro_cached(photo: &Path, preview: &Path) -> Option<crate::training::Sliders> {
-    let models = crate::brain::models_dir();
-    let g = models.join("edit-guesser.json");
+    let g = crate::brain::model_file("edit-guesser.json");
     if !g.exists() {
         return None;
     }
     let mut h = blake3::Hasher::new();
     h.update(photo.to_string_lossy().as_bytes());
-    for f in [photo.to_path_buf(), g, models.join("edit-wb.json")] {
+    for f in [photo.to_path_buf(), g, crate::brain::model_file("edit-wb.json")] {
         if let Ok(m) = std::fs::metadata(&f) {
             let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
             h.update(&t.to_le_bytes());

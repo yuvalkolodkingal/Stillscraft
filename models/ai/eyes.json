@@ -1,0 +1,21 @@
+{
+ "name": "eyes",
+ "version": "eyes-1",
+ "side": 32,
+ "dim": 1,
+ "mean": [
+  0.5,
+  0.5,
+  0.5
+ ],
+ "std": [
+  0.25,
+  0.25,
+  0.25
+ ],
+ "test": {
+  "eyes": 28600,
+  "test_clean": 0.9953,
+  "test_bad_light": 0.9943
+ }
+}

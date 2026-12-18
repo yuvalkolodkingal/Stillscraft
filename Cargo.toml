@@ -16,6 +16,7 @@ assets = [
     ["assets/stillscraft.desktop", "usr/share/applications/", "644"],
     ["assets/stillscraft.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
     ["README.md", "usr/share/doc/stillscraft/README.md", "644"],
+    ["models/ai/*", "usr/share/stillscraft/models/", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -24,6 +25,7 @@ assets = [
     { source = "assets/stillscraft.desktop", dest = "/usr/share/applications/stillscraft.desktop", mode = "644" },
     { source = "assets/stillscraft.png", dest = "/usr/share/icons/hicolor/256x256/apps/stillscraft.png", mode = "644" },
     { source = "README.md", dest = "/usr/share/doc/stillscraft/README.md", mode = "644", doc = true },
+    { source = "models/ai/*", dest = "/usr/share/stillscraft/models/", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]
