@@ -88,8 +88,9 @@ Stillscraft can learn how *you* cull and edit. Everything runs and stays on your
   you set yourself is recorded with its burst (`~/.local/share/stillscraft/training/`, `%APPDATA%\stillscraft\training\`).
   Smart cull, batch auto edit and pasted settings are never recorded. *Import past work* adds older
   `.ps.json` edits and Lightroom / Camera Raw XMP develop settings and ratings from the library's folders.
-- **Image models.** Put `fast.onnx`, `balanced.onnx` and/or `best.onnx` with their `.json` manifests in
-  `~/.local/share/stillscraft/models/` (`STILLSCRAFT_MODELS_DIR` overrides it). *Model size: Auto* runs a two-second
+- **Image models.** The trained models come with Stillscraft (`models/ai/`, installed to
+  `/usr/share/stillscraft/models/`). A file with the same name in `~/.local/share/stillscraft/models/` is used
+  instead, so newer or your own models go there (`STILLSCRAFT_MODELS_DIR` uses only that folder). *Model size: Auto* runs a two-second
   speed test once and picks the biggest size your computer keeps up with. Without a model, everything works as before.
 - **Profiles.** *Train* fits a small personal layer in seconds on the CPU, checks it on 1 in 5 held-back photos and
   says how close it gets. Smart cull then ranks with your culling layer (the hard rules and their reasons stay), and
@@ -176,4 +177,8 @@ Stillscraft is licensed under the GNU AGPL v3.0 or later (see [LICENSE](LICENSE)
 Third-party parts: RAW decoding by rawler (LGPL-2.1), subject detection model U²-Net
 (Qin et al., Apache-2.0, `models/u2netp.onnx`), face detection model YuNet (OpenCV Zoo, MIT, `models/yunet.onnx`),
 face recognition model SFace (OpenCV Zoo, Apache-2.0, `models/sface.onnx`), GUI by egui/eframe (MIT/Apache-2.0).
+The image models in `models/ai/` start from DINOv2 (Meta, Apache-2.0) and MobileNetV4 (timm, Apache-2.0). The
+aesthetic and general culling models were trained on ratings from the AVA dataset, and the Pro edit models on
+retouchers' edits from MIT-Adobe FiveK and PPR10K. Those datasets are for non-commercial research use, so these
+trained weights are shared for non-commercial use only.
 Ideas for the culling workflow came from LightCraft (MIT/Apache-2.0).

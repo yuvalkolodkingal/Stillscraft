@@ -101,10 +101,30 @@ pub fn models_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("stillscraft").join("models")
 }
 
+/// Folders the app's own trained models ship in: the installed package, then the source tree.
+fn bundled_dirs() -> Vec<PathBuf> {
+    let mut v = vec![];
+    if let Some(bin) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        v.push(bin.join("../share/stillscraft/models"));
+    }
+    v.push(PathBuf::from("/usr/share/stillscraft/models"));
+    v.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/models/ai")));
+    v
+}
+
+/// Where a model file is: the user's models folder first (their own or newer models), then the
+/// models that come with Stillscraft. With `STILLSCRAFT_MODELS_DIR` set, only that folder.
+pub fn model_file(name: &str) -> PathBuf {
+    let own = models_dir().join(name);
+    if own.exists() || std::env::var_os("STILLSCRAFT_MODELS_DIR").is_some() {
+        return own;
+    }
+    bundled_dirs().into_iter().map(|d| d.join(name)).find(|p| p.exists()).unwrap_or(own)
+}
+
 /// Sizes whose model files are installed.
 pub fn installed() -> Vec<Size> {
-    let d = models_dir();
-    Size::ALL.into_iter().filter(|s| d.join(format!("{}.onnx", s.file())).exists() && d.join(format!("{}.json", s.file())).exists()).collect()
+    Size::ALL.into_iter().filter(|s| model_file(&format!("{}.onnx", s.file())).exists() && model_file(&format!("{}.json", s.file())).exists()).collect()
 }
 
 pub fn load(size: Size) -> anyhow::Result<Loaded> {
@@ -113,11 +133,12 @@ pub fn load(size: Size) -> anyhow::Result<Loaded> {
 
 /// Load `<stem>.onnx` + `<stem>.json` from the models folder (e.g. the copy the edit models use).
 pub fn load_stem(stem: &str, size: Size) -> anyhow::Result<Loaded> {
-    let d = models_dir();
+    let onnx = model_file(&format!("{stem}.onnx"));
+    let d = onnx.parent().map(|p| p.to_path_buf()).unwrap_or_else(models_dir);
     let manifest: Manifest = serde_json::from_str(&std::fs::read_to_string(d.join(format!("{stem}.json")))?)?;
     let side = manifest.side;
     let model = tract_onnx::onnx()
-        .model_for_path(d.join(format!("{stem}.onnx")))?
+        .model_for_path(&onnx)?
         .with_input_fact(0, f32::fact([1, 3, side, side]).into())?
         .into_optimized()?
         .into_runnable()?;
@@ -278,7 +299,7 @@ pub struct Fp {
 pub fn aesthetic() -> Option<Arc<Loaded>> {
     static A: OnceLock<Option<Arc<Loaded>>> = OnceLock::new();
     A.get_or_init(|| {
-        models_dir().join("aesthetic.onnx").exists().then(|| load_stem("aesthetic", Size::Best).inspect_err(|e| log::warn!("aesthetic model: {e:#}")).ok()).flatten().map(Arc::new)
+        model_file("aesthetic.onnx").exists().then(|| load_stem("aesthetic", Size::Best).inspect_err(|e| log::warn!("aesthetic model: {e:#}")).ok()).flatten().map(Arc::new)
     })
     .clone()
 }

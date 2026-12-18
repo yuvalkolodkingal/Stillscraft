@@ -249,7 +249,7 @@ fn cached(name: &str) -> Option<Arc<Mlp>> {
     let mut c = C.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     c.entry(name.to_string())
         .or_insert_with(|| {
-            let p = MODELS_FROM.get().cloned().unwrap_or_else(crate::brain::models_dir).join(name);
+            let p = MODELS_FROM.get().map(|d| d.join(name)).unwrap_or_else(|| crate::brain::model_file(name));
             p.exists().then(|| Mlp::load(&p).inspect_err(|e| log::warn!("{}: {e:#}", p.display())).ok()).flatten().map(Arc::new)
         })
         .clone()
