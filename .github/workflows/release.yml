@@ -37,18 +37,26 @@ jobs:
     strategy:
       matrix:
         include:
+          # Built inside Debian 12 so the binary links against glibc 2.36:
+          # the .deb then installs on Debian 12+, Ubuntu 22.10+ and newer.
+          # (The ubuntu-latest host would require its own, newer glibc.)
           - os: ubuntu-latest
+            container: debian:bookworm
             archive: stillscraft-linux-x86_64.tar.gz
           - os: windows-latest
             archive: stillscraft-windows-x86_64.zip
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     steps:
+      - name: Container build tools
+        if: runner.os == 'Linux'
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config cmake
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Linux libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+        run: apt-get install -y --no-install-recommends libxkbcommon-dev libgl1-mesa-dev libegl1-mesa-dev
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Package (Linux)
